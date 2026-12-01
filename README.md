@@ -6,7 +6,7 @@
 ![Tests](https://img.shields.io/badge/tests-1712%20passing-brightgreen)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
-**Mimi** is a personal life-organiser made of two apps I designed and built: an Android app (habits,
+**Mimi** is a personal life-organiser made of two apps I designed and built: an [Android app](https://github.com/REralph/mimi-android-app) (habits,
 calendar, tasks, gym log, dream journal) and this **Windows desktop companion**, which syncs with the
 phone over home Wi-Fi and adds a big-screen calendar, a skin-care and supplements planner, a daily
 Vitality score, and a job-application tracker that reads Gmail.
@@ -61,8 +61,8 @@ is the real app, which pairs with the Mimi phone app over Wi-Fi.
 Kotlin 2.4 · Compose Multiplatform (Desktop) · Material 3 · kotlinx.serialization · Java HTTP client ·
 javax.crypto (AES-GCM, HMAC) · ZXing (QR codes) · Gmail REST API with OAuth 2.0 · Gradle · jpackage (MSI)
 
-The Android half (Kotlin, Jetpack Compose, Room, WorkManager) lives in a separate private repository
-because it holds personal data.
+The Android half (Kotlin, Jetpack Compose, Room, WorkManager) is
+**[mimi-android-app](https://github.com/REralph/mimi-android-app)**.
 
 ## Build and run
 
@@ -83,7 +83,7 @@ the Mimi Android app on the same Wi-Fi, or the demo mode.
 ## More
 
 - **[User guide](docs/USER_GUIDE.md)**: every page and setting in detail.
-- The Android half of Mimi (Kotlin, Jetpack Compose, Room) is a separate private repository.
+- **[Mimi for Android](https://github.com/REralph/mimi-android-app)**: the phone half (Kotlin, Jetpack Compose, Room).
 
 ## Licence
 
