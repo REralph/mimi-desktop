@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -62,27 +63,33 @@ internal fun Tip(text: String, content: @Composable () -> Unit) {
     )
 }
 
-/** A habit as only its emoji (its name appears when the pointer rests on it); filled in the habit's colour when recorded that day. */
+/**
+ * A habit as only its emoji (its name appears when the pointer rests on it); filled in the habit's colour when recorded that day. [points] (2026-11-26) is what the habit is worth, shown as a small muted
+ * tag UNDER the emoji: "+10" for a good habit, a red-tinted "−15" for a bad one, "0" for one that isn't scored; null shows nothing.
+ */
 @Composable
-internal fun EmojiButton(habit: Habit, on: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun EmojiButton(habit: Habit, on: Boolean, enabled: Boolean, points: Int? = null, onClick: () -> Unit) {
     val shape = RoundedCornerShape(10.dp)
-    Tip(habit.name) {
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .clip(shape)
-                .background(if (on) habit.color.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.06f))
-                .border(if (on) 1.5.dp else 0.dp, if (on) habit.color else Color.Transparent, shape)
-                .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(habit.emoji, fontSize = 17.sp, lineHeight = 19.sp, modifier = Modifier.alpha(if (on) 1f else 0.75f))
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Tip(habit.name) {
+            Box(
+                modifier = Modifier
+                    .size(EMOJI_BUTTON_DP.dp)
+                    .clip(shape)
+                    .background(if (on) habit.color.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.06f))
+                    .border(if (on) 1.5.dp else 0.dp, if (on) habit.color else Color.Transparent, shape)
+                    .then(if (enabled) Modifier.clickable(onClick = onClick) else Modifier),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(habit.emoji, fontSize = 17.sp, lineHeight = 19.sp, modifier = Modifier.alpha(if (on) 1f else 0.75f))
+            }
         }
+        if (points != null) PointsTag(points)
     }
 }
 
 /**
- * A small pencil: opens the choices for the evening it sits on. It is a little smaller than [TickButton] (so a week of rows stays short)
+ * A small pencil: opens the choices for the evening it sits on. It is a little smaller than the tick (so a week of rows stays short)
  * and sits just before it. The pencil is drawn as strokes (not as a text glyph) so it looks the same whatever fonts the PC has.
  */
 @Composable
@@ -152,43 +159,9 @@ internal fun RepeatMark(tip: String, modifier: Modifier = Modifier) {
 /** The width and height of the [RepeatMark]. */
 internal const val REPEAT_MARK_DP = 14
 
-/** The width and height of the round [TickButton]. */
+/** The width and height of a tick: the Supplements card's and the Skin care card's (see [NeonTick]). */
 internal const val TICK_BUTTON_DP = 24
 
 /** The width and height of the round [EditButton]. */
 internal const val EDIT_BUTTON_DP = 18
 
-/**
- * A round tick: an empty ring until it is ticked, then solid green with a ✓. Tapping it ticks it, and tapping a ticked one
- * takes the tick back. [presumed] draws it as a soft green ✓ instead — not ticked, but counted as taken (a day from before
- * ticking began). The ✓ is drawn as strokes (not as a text glyph) so it looks the same whatever fonts the PC has.
- */
-@Composable
-internal fun TickButton(done: Boolean, tip: String, modifier: Modifier = Modifier, presumed: Boolean = false, onClick: () -> Unit) {
-    val ink = when {
-        done -> Color(0xFF14141C)
-        presumed -> GoodColor
-        else -> GoodColor.copy(alpha = 0.55f)
-    }
-    Tip(tip) {
-        Box(
-            modifier = modifier
-                .size(TICK_BUTTON_DP.dp)
-                .clip(CircleShape)
-                .background(if (done) GoodColor else if (presumed) GoodColor.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f))
-                .border(1.dp, if (done) Color.Transparent else GoodColor.copy(alpha = if (presumed) 0.55f else 0.6f), CircleShape)
-                .clickable(onClick = onClick),
-            contentAlignment = Alignment.Center,
-        ) {
-            Canvas(Modifier.size(11.dp)) {
-                val w = size.width
-                val h = size.height
-                drawPath(
-                    Path().apply { moveTo(w * 0.05f, h * 0.55f); lineTo(w * 0.38f, h * 0.88f); lineTo(w * 0.95f, h * 0.15f) },
-                    ink,
-                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-                )
-            }
-        }
-    }
-}

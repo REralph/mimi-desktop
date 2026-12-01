@@ -4,8 +4,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.a2desktop.logic.DayPick
+import com.example.a2desktop.logic.MAX_LEAD_DAYS
 import com.example.a2desktop.logic.SmartDate
 import com.example.a2desktop.logic.WorkSchedule
+import com.example.a2desktop.logic.ALWAYS_LEAD_DAYS
+import com.example.a2desktop.logic.defaultLeadDays
 import com.example.a2desktop.logic.displayEmojis
 import com.example.a2desktop.logic.isProjectedOccurrence
 import com.example.a2desktop.logic.isSmartProjected
@@ -16,6 +19,7 @@ import com.example.a2desktop.logic.titleKey
 import com.example.a2desktop.model.CalendarEvent
 import com.example.a2desktop.model.UpcomingItem
 import com.example.a2desktop.model.UpcomingKind
+import com.example.a2desktop.link.CrashLog
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -45,6 +49,13 @@ internal data class CalendarEmojiFile(
     val uses: Map<String, Int> = emptyMap(),
     val done: List<DoneMark> = emptyList(),
     val days: Map<String, String> = emptyMap(),
+    /** How many days ahead each recurring thing first shows in the Upcoming list ([titleKey] to days); a title that isn't here uses [defaultLeadDays]. */
+    val leads: Map<String, Int> = emptyMap(),
+    /**
+     * Every tick ever made on a recurring thing, oldest first — [done] only keeps the latest one per occurrence, which is not enough to say how often something was done on time. [DoneMark.dueEpochDay]
+     * here is the day the tick was judged against (the day the thing was due), or null when that wasn't known (then it counts as on time).
+     */
+    val history: List<DoneMark> = emptyList(),
 )
 
 /** One emoji on a day of the Calendar: [done] means full colour, otherwise it is shaded (not done yet). */
@@ -101,14 +112,46 @@ class CalendarEmojiStore(private val file: File? = null) {
     var days by mutableStateOf(loaded.days)
         private set
 
+    /** How many days ahead the user chose for a recurring thing to first show in the Upcoming list ([titleKey] to days); a title that isn't here uses [defaultLeadDays]. */
+    var leads by mutableStateOf(loaded.leads)
+        private set
+
+    /** Every tick made on a recurring thing, with the day it was due when that was known (see [CalendarEmojiFile.history]). */
+    var history by mutableStateOf(loaded.history)
+        private set
+
+    /**
+     * What the Vitality card counts as the things done: [history], plus any tick in [done] that the history doesn't have (ticks made before the history was kept), which count as on time. A tick that
+     * was taken back is in neither.
+     */
+    fun choreLog(): List<DoneMark> =
+        history + done.filter { mark -> history.none { titleKey(it.title) == titleKey(mark.title) && it.doneEpochDay == mark.doneEpochDay } }.map { it.copy(dueEpochDay = null) }
+
     private fun save() {
         val f = file ?: return
         runCatching {
             f.parentFile?.mkdirs()
             val temp = File(f.parentFile, f.name + ".tmp")
-            temp.writeText(json.encodeToString(CalendarEmojiFile(items, uses, done, days)))
+            temp.writeText(json.encodeToString(CalendarEmojiFile(items, uses, done, days, leads, history)))
             Files.move(temp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
+        }.onFailure { CrashLog.record("Couldn't save the calendar emoji (calendar-emojis.json)", it) }
+    }
+
+    // ---- when a recurring thing shows in the Upcoming list ----
+
+    /** How many days before it is due the recurring thing called [title] first shows in the Upcoming list: the user's choice, else [defaultLeadDays] (2 for the bed, 3 for the water change, 4 for the haircut, 3 otherwise). */
+    fun leadFor(title: String): Int = leads[titleKey(title)] ?: defaultLeadDays(title)
+
+    /** Sets how many days ahead [title] first shows (0 to [MAX_LEAD_DAYS]); setting what the default already is takes the choice back. */
+    @Synchronized
+    fun setLead(title: String, days: Int) {
+        val key = titleKey(title)
+        if (key.isEmpty()) return
+        val value = if (days >= ALWAYS_LEAD_DAYS) ALWAYS_LEAD_DAYS else days.coerceIn(0, MAX_LEAD_DAYS)
+        val next = if (value == defaultLeadDays(title)) leads - key else leads + (key to value)
+        if (next == leads) return
+        leads = next
+        save()
     }
 
     // ---- the emoji of a title ----
@@ -178,13 +221,21 @@ class CalendarEmojiStore(private val file: File? = null) {
     /** The day the occurrence of [title] due on [due] was done, or null if it hasn't been. */
     fun doneOn(title: String, due: LocalDate): LocalDate? = done.lastOrNull { matches(it, title, due) }?.let { LocalDate.ofEpochDay(it.doneEpochDay) }
 
-    /** Ticks off [title] (due on [due], or null for one not on the Upcoming list) as done on [on]. */
+    /** The latest day anything called [title] was ticked off, or null if it never has been. */
+    fun lastDone(title: String): LocalDate? =
+        done.filter { titleKey(it.title) == titleKey(title) }.maxOfOrNull { it.doneEpochDay }?.let { LocalDate.ofEpochDay(it) }
+
+    /**
+     * Ticks off [title] (due on [due], or null for one not on the Upcoming list) as done on [on]. [judgedDue] is the day it was really due when it was ticked (the day the Upcoming list showed it
+     * for) — the Vitality card compares it with [on] to say whether it was on time; leave it out when that isn't known.
+     */
     @Synchronized
-    fun complete(title: String, due: LocalDate?, on: LocalDate) {
+    fun complete(title: String, due: LocalDate?, on: LocalDate, judgedDue: LocalDate? = null) {
         if (titleKey(title).isEmpty()) return
         val without = if (due == null) done.filterNot { titleKey(it.title) == titleKey(title) && it.dueEpochDay == null && it.doneEpochDay == on.toEpochDay() }
         else done.filterNot { matches(it, title, due) }
         done = (without + DoneMark(title.trim(), due?.toEpochDay(), on.toEpochDay())).takeLast(KEEP_DONE)
+        history = (history + DoneMark(title.trim(), judgedDue?.toEpochDay(), on.toEpochDay())).takeLast(KEEP_DONE)
         save()
     }
 
@@ -195,15 +246,19 @@ class CalendarEmojiStore(private val file: File? = null) {
     @Synchronized
     fun renameDone(from: String, to: String, due: LocalDate) {
         if (titleKey(from) == titleKey(to) || titleKey(to).isEmpty() || done.none { matches(it, from, due) }) return
+        val doneDay = done.last { matches(it, from, due) }.doneEpochDay
         done = done.map { if (matches(it, from, due)) it.copy(title = to.trim()) else it }
+        history = history.map { if (titleKey(it.title) == titleKey(from) && it.doneEpochDay == doneDay) it.copy(title = to.trim()) else it } // the history follows the new name
         save()
     }
 
     /** Takes back the tick on the occurrence of [title] due on [due]. */
     @Synchronized
     fun undo(title: String, due: LocalDate) {
-        if (!isDone(title, due)) return
+        val mark = done.lastOrNull { matches(it, title, due) } ?: return
         done = done.filterNot { matches(it, title, due) }
+        // The tick leaves the history too (the latest one for that thing on that day).
+        history.indexOfLast { titleKey(it.title) == titleKey(title) && it.doneEpochDay == mark.doneEpochDay }.takeIf { it >= 0 }?.let { i -> history = history.filterIndexed { n, _ -> n != i } }
         save()
     }
 

@@ -8,10 +8,17 @@ import com.example.a2desktop.link.LinkCareCommand
 import com.example.a2desktop.link.LinkSkinCare
 import com.example.a2desktop.logic.CARE_MAX_CUSTOM_PRODUCTS
 import com.example.a2desktop.logic.CustomProduct
+import com.example.a2desktop.logic.DayRoutine
 import com.example.a2desktop.logic.EveningKind
 import com.example.a2desktop.logic.Product
+import com.example.a2desktop.logic.REMOVABLE_PRODUCTS
 import com.example.a2desktop.logic.SkinCareLog
 import com.example.a2desktop.logic.SkinState
+import com.example.a2desktop.logic.UvLookup
+import com.example.a2desktop.logic.WorkSchedule
+import com.example.a2desktop.logic.planRoutine
+import com.example.a2desktop.logic.withoutProducts
+import com.example.a2desktop.link.CrashLog
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -40,6 +47,10 @@ internal data class SkinCareFile(
     /** Epoch day -> [EveningKind] name, for evenings whose product the user chose with the edit button. */
     val chosenKinds: Map<Long, String> = emptyMap(),
 )
+
+/** The products taken off the list, by name (see [SkinCareStore.retired]); a file of its own so what the phone sends never wipes it. */
+@Serializable
+internal data class SkinRemovedFile(val removed: List<String> = emptyList())
 
 internal fun SkinState.toFile(): SkinCareFile = toWire().let { w ->
     SkinCareFile(
@@ -92,6 +103,54 @@ class SkinCareStore(private val file: File? = null) {
     /** The user's own extra products, in the order they were added. */
     val customProducts: List<CustomProduct> get() = state.products
 
+    /** Where the products taken off the list are kept: a small file beside the record, never touched by what the phone sends (null = in memory only). */
+    private val removedFile: File? = file?.let { File(it.parentFile, "skincare-removed.json") }
+
+    /**
+     * The built-in products the user has taken off their list (the gear on the Skin care card). Kept on THIS PC only — the phone's own plan still has them —
+     * and used by [plan], so the card, the Calendar's markers, the Skin care page and the Kindle page all plan without them.
+     */
+    var retired: Set<Product> by mutableStateOf(readRetired())
+        private set
+
+    private fun readRetired(): Set<Product> {
+        val names = removedFile?.let { f -> runCatching { json.decodeFromString<SkinRemovedFile>(f.readText()).removed }.getOrNull() } ?: return emptySet()
+        return names.mapNotNull { name -> REMOVABLE_PRODUCTS.firstOrNull { it.name == name } }.toSet()
+    }
+
+    private fun saveRetired() {
+        val f = removedFile ?: return
+        runCatching {
+            f.parentFile?.mkdirs()
+            val temp = File(f.parentFile, f.name + ".tmp")
+            temp.writeText(json.encodeToString(SkinRemovedFile(retired.map { it.name })))
+            Files.move(temp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }.onFailure { CrashLog.record("Couldn't save the removed skin-care products (skincare-removed.json)", it) }
+    }
+
+    /** Takes a built-in product off the list: the plan stops using it from now on (nothing already recorded is changed). */
+    @Synchronized
+    fun retire(product: Product) {
+        if (product !in REMOVABLE_PRODUCTS || product in retired) return
+        retired = retired + product
+        saveRetired()
+    }
+
+    /** Puts a product taken off the list back. */
+    @Synchronized
+    fun restore(product: Product) {
+        if (product !in retired) return
+        retired = retired - product
+        saveRetired()
+    }
+
+    /**
+     * The routine from the day it began through [ahead] days after [today], worked out from the record and then with the removed products left out
+     * ([withoutProducts]) — the one way every card and page gets the plan.
+     */
+    fun plan(today: LocalDate, ahead: Int, work: WorkSchedule, uv: UvLookup): List<DayRoutine> =
+        planRoutine(today, startedOn, ahead, log, work, uv, confirmFrom).withoutProducts(retired)
+
     /** Where changes go while the phone keeps the record; null = made here. */
     var sender: CareSender? = null
 
@@ -106,7 +165,7 @@ class SkinCareStore(private val file: File? = null) {
             val temp = File(f.parentFile, f.name + ".tmp")
             temp.writeText(json.encodeToString(state.toFile()))
             Files.move(temp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
+        }.onFailure { CrashLog.record("Couldn't save the skin-care record (skincare.json)", it) }
     }
 
     /** What the phone now holds: shown as it is, and kept in the file as a copy. */
@@ -200,6 +259,15 @@ class SkinCareStore(private val file: File? = null) {
     @Synchronized
     fun setChosen(date: LocalDate, kind: EveningKind?) {
         change(command("skin.setChosen", date, kind = kind?.name)) { it.setChosen(date, kind) }
+    }
+
+    /**
+     * What the pencil does when [kind] is picked for [date]'s evening ([today] is the day it is now; see [SkinState.chooseEvening]): an evening still to come, or tonight, is chosen
+     * ([setChosen]); a product picked for one that has already gone is recorded as what was used ([setUsed]), so it counts at once and the nights after it are arranged from it.
+     */
+    @Synchronized
+    fun chooseEvening(date: LocalDate, kind: EveningKind?, today: LocalDate) {
+        if (kind != null && kind != EveningKind.REST && date.isBefore(today)) setUsed(date, kind) else setChosen(date, kind)
     }
 
     /** For when an exfoliant was used (or wasn't) on a night other than the plan said; [exfoliant] is which one. */

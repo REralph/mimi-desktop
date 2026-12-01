@@ -18,6 +18,8 @@ object CrashLog {
         get() = File(System.getProperty("a2desktop.logDir")?.let(::File) ?: LinkStorage.defaultDir(), "crash.log")
 
     fun record(what: String, error: Throwable? = null) {
+        // One line of it also goes in the activity log, so there is a single timeline (the stack trace stays here).
+        com.example.a2desktop.diag.AppLog.error(what, error)
         runCatching {
             val target = file
             target.parentFile?.mkdirs()

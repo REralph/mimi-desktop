@@ -11,6 +11,7 @@ import com.example.a2desktop.data.jobsQuery
 import com.example.a2desktop.logic.CLASSIFIER_VERSION
 import com.example.a2desktop.logic.EmailMessage
 import com.example.a2desktop.logic.FolderJob
+import com.example.a2desktop.logic.JobStages
 import com.example.a2desktop.logic.JobStatus
 import com.example.a2desktop.logic.jobKeyOfTitle
 import java.io.File
@@ -202,6 +203,28 @@ class JobsStoreTest {
         assertEquals(1, s.accounts.single().emailsFound, "mail older than the search covers is kept, not mistaken for deleted")
     }
 
+    @Test fun anUnsuccessfulJobMovesToTheBottomOnItsOwnOnceItIsAMonthOldAndTheNumbersFollow() {
+        val day = 24L * 60 * 60 * 1000
+        val start = java.time.ZonedDateTime.of(2026, 11, 1, 12, 0, 0, 0, java.time.ZoneId.of("Europe/London")).toInstant().toEpochMilli()
+        val mail = FakeMail().apply {
+            messages = listOf(
+                EmailMessage("m1", "t1", "Northgate <careers@northgate.nhs.uk>", "Your application", start, acknowledgement),
+                EmailMessage("m2", "t1", "Northgate <careers@northgate.nhs.uk>", "Your application", start + day, rejection),
+            )
+        }
+        var now = start + 20 * day
+        val s = store(mail = mail, clock = { now })
+        s.connect(account)
+        assertEquals(JobStatus.REJECTED, s.rows.single { it.title.startsWith("Northgate") }.status)
+        assertEquals(listOf("Northgate", "Lakeside"), s.rows.map { it.title.substringBefore(' ') }, "applied for 20 days ago: not old yet, so it is above the undated one")
+        assertEquals(listOf("1", "2"), s.rows.map { it.label })
+
+        now = start + 40 * day // more than a month on, and nothing else has happened
+        s.refreshFolders() // what the page does every few seconds
+        assertEquals(listOf("Lakeside", "Northgate"), s.rows.map { it.title.substringBefore(' ') }, "now it is filed at the bottom, by itself")
+        assertEquals(listOf("1", "2"), s.rows.map { it.label }, "and the numbers are the new places")
+    }
+
     @Test fun aScanGoogleCutsShortKeepsWhatItReadSaysWhyAndPicksUpTheRestNextTime() {
         val mail = FakeMail().apply {
             messages = listOf(msg(1, rejection), msg(2, "Thank you for applying for Clinic Clerk at Northgate College Healthcare. We have received your application."), msg(3, "Hello, a parcel."))
@@ -320,6 +343,50 @@ class JobsStoreTest {
         assertEquals(2, again.rows.size, "nothing ticked, nothing deleted")
     }
 
+    @Test fun clickingStageBoxesIsKeptAndTogglingTwiceBringsItBackAndClearingHandsItBackToTheEmails() {
+        val list = listOf(job("Northgate", 2, created = 3 * day), job("Riverton", 3, created = 2 * day))
+        val file = File(temp(), "jobs.json")
+        fun open() = JobsStore(file, FakeMail(), { list }, scope = scope, clock = { 5_000L })
+        val key = jobKeyOfTitle("Northgate")
+        val s = open()
+        val row = { st: JobsStore -> st.rows.single { it.title == "Northgate" } }
+        assertEquals(JobStages(), row(s).stages, "no email yet: nothing lit")
+        s.toggleStage(key, JobStatus.INTERVIEW)
+        assertEquals(JobStages(applied = true, interview = true), row(s).stages, "lighting Interview lights Applied too")
+        assertTrue(row(s).overridden)
+        s.toggleStage(key, JobStatus.REJECTED)
+        assertEquals(JobStages(applied = true, interview = true, unsuccessful = true), row(s).stages, "went to the interview, then unsuccessful")
+        val again = open()
+        assertEquals(JobStages(applied = true, interview = true, unsuccessful = true), row(again).stages, "kept for the next run")
+        again.toggleStage(key, JobStatus.REJECTED)
+        assertEquals(JobStages(applied = true, interview = true), row(again).stages, "pressing a lit box dims it")
+        again.clearMarks(listOf(key))
+        assertEquals(JobStages(), row(again).stages, "back to what the emails and the folder say")
+        assertTrue(!row(again).overridden)
+        again.toggleStage("folder:not a job", JobStatus.OFFER) // an unknown job is ignored
+        assertEquals(2, again.rows.size)
+    }
+
+    @Test fun markingAStageOnManyJobsAtOnceKeepsTheirOtherBoxesAndClearingTakesBackOldWholeStatusChoicesToo() {
+        val list = listOf(job("Northgate", 2), job("Riverton", 3), job("Lakeside", 6))
+        val s = JobsStore(null, FakeMail(), { list }, scope = scope, clock = { 5_000L })
+        val keys = list.map { it.key }
+        s.toggleStage(keys[0], JobStatus.INTERVIEW)
+        s.setStageOfAll(keys.take(2), JobStatus.REJECTED, on = true)
+        fun stages(title: String) = s.rows.single { it.title == title }.stages
+        assertEquals(JobStages(applied = true, interview = true, unsuccessful = true), stages("Northgate"), "its earlier Interview mark is still there")
+        assertEquals(JobStages(applied = true, unsuccessful = true), stages("Riverton"))
+        assertEquals(JobStages(), stages("Lakeside"), "a job not in the list is untouched")
+        s.setStageOfAll(keys, JobStatus.NOT_SEEN) // not a box: ignored
+        s.setStageOfAll(emptyList(), JobStatus.OFFER)
+        s.setStatus(keys[2], JobStatus.OFFER) // an old whole-status choice
+        assertEquals(JobStatus.OFFER, s.rows.single { it.title == "Lakeside" }.status)
+        s.clearMarks(keys)
+        assertTrue(s.rows.all { !it.overridden && it.stages == JobStages() }, "everything you set by hand is gone, boxes and old choices alike")
+        s.setStageOfAll(keys, JobStatus.ACCEPTED)
+        s.deleteAll(listOf(keys[0]))
+        assertEquals(listOf("Lakeside", "Riverton"), s.rows.sortedBy { it.title }.map { it.title })
+    }
     @Test fun rulesThatChangedMeanTheOldScanIsDroppedSoItIsReadAgain() {
         val file = File(temp(), "jobs.json")
         val mail = FakeMail().apply { messages = listOf(msg(1, rejection)) }

@@ -2,6 +2,7 @@ package com.example.a2desktop.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -56,6 +57,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.a2desktop.data.JobAccount
 import com.example.a2desktop.data.JobsStore
+import com.example.a2desktop.logic.JOB_STAGES
 import com.example.a2desktop.logic.JobRow
 import com.example.a2desktop.logic.JobStatus
 import com.example.a2desktop.logic.Ticks
@@ -88,7 +90,7 @@ private fun dayText(millis: Long) = Instant.ofEpochMilli(millis).atZone(ZoneId.s
 
 /**
  * The Jobs page: one table of every job — each folder in `1. Work\1. Jobs Applying to now` (watched by itself) and each application found only in
- * your email — in the order you applied, the most recent first, so job 1 is the newest and the numbers move as applications come and go. Beside
+ * your email — in the order you applied, the most recent first, so job 1 is the newest and the numbers move as applications come and go (except that unsuccessful jobs applied for over a month ago are filed at the very bottom). Beside
  * each title is where it stands — what its emails say, or what its folder says, or "No email yet". The **Connect Gmail** button in the header says
  * whether the mail is connected and opens the Connect view ([onOpenConnect]). Lives on this PC only and needs no phone.
  */
@@ -117,7 +119,7 @@ fun JobsPage(store: JobsStore, onOpenConnect: () -> Unit = {}) {
                     "Every folder in 1. Jobs Applying to now is a job, and so is every application Mimi finds in your email that has no folder. They are in " +
                         "the order you applied (from the first email about it, or when its folder was made), so 1 is the newest — and the numbers move as " +
                         "new applications come in. Tick the boxes beside the numbers — or press on one and drag down (or up) over the others — to change " +
-                        "the status of several jobs at once, or to delete them from this list.",
+                        "the status of several jobs at once, or to delete them from this list. Unsuccessful jobs from over a month ago sit at the very bottom.",
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(bottom = 4.dp),
                 )
                 if (rows.isEmpty()) {
@@ -139,7 +141,8 @@ fun JobsPage(store: JobsStore, onOpenConnect: () -> Unit = {}) {
         if (chosen.isNotEmpty()) {
             SelectionBar(
                 count = chosen.size,
-                onSet = { status -> store.setStatusOfAll(chosen, status); selected = emptySet() },
+                onMark = { stage -> store.setStageOfAll(chosen, stage, true); selected = emptySet() },
+                onUseEmails = { store.clearMarks(chosen); selected = emptySet() },
                 onDelete = { store.deleteAll(chosen); selected = emptySet() },
                 onClear = { selected = emptySet() },
                 modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 20.dp, start = 24.dp, end = 36.dp),
@@ -149,13 +152,13 @@ fun JobsPage(store: JobsStore, onOpenConnect: () -> Unit = {}) {
 }
 
 /**
- * The bar that floats at the bottom of the Jobs page (PC7.10) while jobs are ticked: how many, then one press sets all of them to a status, sends
- * them back to what their emails say ([onSet] with null), deletes them, or unticks them. It stays in view however far down the table you are.
+ * The bar that floats at the bottom of the Jobs page (PC7.10) while jobs are ticked: how many, then one press lights a stage box on all of them ([onMark]), sends
+ * them back to what their emails say ([onUseEmails]), deletes them, or unticks them. It stays in view however far down the table you are.
  * **Delete** asks first, in the bar itself: it takes the jobs off Mimi's list for good and never touches a folder on disk, and says so.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SelectionBar(count: Int, onSet: (JobStatus?) -> Unit, onDelete: () -> Unit, onClear: () -> Unit, modifier: Modifier) {
+private fun SelectionBar(count: Int, onMark: (JobStatus) -> Unit, onUseEmails: () -> Unit, onDelete: () -> Unit, onClear: () -> Unit, modifier: Modifier) {
     // Asking "are you sure" is forgotten if the selection changes under it, so a confirm never applies to jobs other than the ones it was asked about.
     var confirming by remember(count) { mutableStateOf(false) }
     GlassSurface(modifier = modifier.devRef("7.10", "Selection bar"), alpha = 1f, color = DarkSurfaceVariant, shape = RoundedCornerShape(16.dp)) {
@@ -173,15 +176,15 @@ private fun SelectionBar(count: Int, onSet: (JobStatus?) -> Unit, onDelete: () -
                 TextButton(onClick = { confirming = false }) { Text("Cancel") }
             } else {
                 Text("$count selected", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                Text("Set to", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                JobStatus.entries.forEach { status ->
+                Text("Mark as", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                JOB_STAGES.forEach { status ->
                     val color = jobStatusColor(status)
                     Text(
                         status.label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = color,
-                        modifier = Modifier.clip(RoundedCornerShape(50)).background(color.copy(alpha = 0.18f)).clickable { onSet(status) }.padding(horizontal = 12.dp, vertical = 5.dp),
+                        modifier = Modifier.clip(RoundedCornerShape(50)).background(color.copy(alpha = 0.18f)).clickable { onMark(status) }.padding(horizontal = 12.dp, vertical = 5.dp),
                     )
                 }
-                TextButton(onClick = { onSet(null) }) { Text("Use what the emails say") }
+                TextButton(onClick = onUseEmails) { Text("Use what the emails say") }
                 TextButton(onClick = { confirming = true }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
                 TextButton(onClick = onClear) { Text("Clear") }
             }
@@ -245,7 +248,7 @@ private fun JobsTable(rows: List<JobRow>, filter: JobStatus?, store: JobsStore, 
         }
         HeaderCell(labelHeader, Modifier.width(LABEL_WIDTH))
         HeaderCell("Job", Modifier.weight(3f))
-        HeaderCell("Status", Modifier.width(150.dp))
+        HeaderCell("Stages — click a box to light or dim it", Modifier.width(STAGES_WIDTH))
         HeaderCell("Latest email", Modifier.width(170.dp))
         HeaderCell("Why", Modifier.weight(3.4f))
     }
@@ -356,7 +359,7 @@ private fun JobRowView(row: JobRow, store: JobsStore, ticked: Boolean) {
             val sub = listOfNotNull(base, also).joinToString(" · ").ifEmpty { null }
             if (sub != null) Text(sub, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        Box(modifier = Modifier.width(150.dp)) { StatusChip(row, store) }
+        Box(modifier = Modifier.width(STAGES_WIDTH)) { StageBoxes(row, store) }
         Column(modifier = Modifier.width(170.dp).padding(end = 12.dp)) {
             val last = row.lastEvent
             if (last == null) Text("—", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -380,25 +383,41 @@ private fun JobRowView(row: JobRow, store: JobsStore, ticked: Boolean) {
     }
 }
 
-/** The status as a coloured pill; tapping it offers to set the status by hand, go back to what the emails say, or hide the job. */
+/** How wide the column of stage boxes is: five boxes and the small menu button. */
+private val STAGES_WIDTH = 368.dp
+
+/**
+ * The stage boxes (Applied, Interview, Offer, Accepted, Unsuccessful): a box is lit in its colour if the job went through that stage — from its
+ * emails and folder, or because you lit it — and dim if it did not, so a job that reached the interview and then went unsuccessful shows
+ * Applied, Interview and Unsuccessful and nothing else. **Click a box to light or dim it** (your word; kept). The small ⋯ button has what is
+ * left of the old menu: go back to what the emails say, or hide the job.
+ */
 @Composable
-private fun StatusChip(row: JobRow, store: JobsStore) {
+private fun StageBoxes(row: JobRow, store: JobsStore) {
     var open by remember { mutableStateOf(false) }
-    val color = jobStatusColor(row.status)
-    Box {
-        Row(
-            modifier = Modifier.clip(RoundedCornerShape(50)).background(color.copy(alpha = 0.18f)).clickable { open = true }.padding(horizontal = 12.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(row.status.label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, color = color)
-            Text(if (row.overridden) " ✎" else " ▾", style = MaterialTheme.typography.labelMedium, color = color)
+    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+        JOB_STAGES.forEach { stage ->
+            val lit = row.stages.has(stage)
+            val color = jobStatusColor(stage)
+            Text(
+                stage.label, style = MaterialTheme.typography.labelSmall, fontWeight = if (lit) FontWeight.Bold else FontWeight.Normal,
+                color = if (lit) color else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.clip(RoundedCornerShape(8.dp))
+                    .background(if (lit) color.copy(alpha = 0.22f) else Color.Transparent)
+                    .border(1.dp, if (lit) color.copy(alpha = 0.6f) else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.16f), RoundedCornerShape(8.dp))
+                    .clickable { store.toggleStage(row.key, stage) }
+                    .padding(horizontal = 7.dp, vertical = 5.dp),
+            )
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-            JobStatus.entries.forEach { status ->
-                DropdownMenuItem(text = { Text("Set to ${status.label}", color = jobStatusColor(status)) }, onClick = { open = false; store.setStatus(row.key, status) })
+        Box {
+            Text(
+                "⋯", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { open = true }.padding(horizontal = 6.dp, vertical = 2.dp),
+            )
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                if (row.overridden) DropdownMenuItem(text = { Text("Use what the emails say") }, onClick = { open = false; store.clearMarks(listOf(row.key)) })
+                DropdownMenuItem(text = { Text("Hide this job") }, onClick = { open = false; store.hide(row.key) })
             }
-            if (row.overridden) DropdownMenuItem(text = { Text("Use what the emails say") }, onClick = { open = false; store.setStatus(row.key, null) })
-            DropdownMenuItem(text = { Text("Hide this job") }, onClick = { open = false; store.hide(row.key) })
         }
     }
 }

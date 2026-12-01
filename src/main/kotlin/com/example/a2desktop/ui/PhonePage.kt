@@ -38,6 +38,7 @@ import androidx.compose.foundation.background
 import com.example.a2desktop.data.DesktopStore
 import com.example.a2desktop.link.LinkController
 import com.example.a2desktop.link.LinkStorage
+import com.example.a2desktop.link.Unreachable
 
 /**
  * Phone link — connect this PC to the Mimi app on the phone. The phone is the source of truth and keeps its data; this app shows a copy
@@ -100,7 +101,12 @@ private fun ConnectionCard(store: DesktopStore, link: LinkController, modifier: 
                 Text(problem, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
             }
             if (link.vpnHint) {
-                Text("A VPN is running on this PC — it may be blocking your home network.", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(top = 6.dp))
+                Text(
+                    "A VPN is running on this PC — it may be blocking your home network, and then nothing on it (not even the router) can be reached. " +
+                        "Turn on its “Allow LAN connections” (Proton VPN: Settings → Connection → Advanced settings), or pause the VPN; this PC looks again the moment it is switched off.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
             }
 
             if (link.pendingCount > 0) {
@@ -109,6 +115,11 @@ private fun ConnectionCard(store: DesktopStore, link: LinkController, modifier: 
                         if (link.pendingCount == 1) "1 change waiting for the phone" else "${link.pendingCount} changes waiting for the phone",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "They are kept with the time you made them. When the phone answers, the newest change to each thing wins — yours or the phone's.",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(bottom = 4.dp),
                     )
                     link.pendingLabels.take(5).forEach {
                         Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -172,12 +183,14 @@ private fun ConnectionCard(store: DesktopStore, link: LinkController, modifier: 
                     )
                 }
                 if (!link.reachable && !link.syncing) {
-                    Text(
-                        "It keeps trying by itself.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
+                    val why = link.whyUnreachable
+                    // A block on this PC with a VPN running is already explained, with the fix, by the VPN paragraph above: no second one.
+                    val advice = if (why == Unreachable.BLOCKED && link.vpnHint) null
+                    else why?.hint?.takeIf { it.isNotBlank() }
+                        ?: "It keeps trying by itself. If the phone has been quiet for a while, open Mimi on it (on the same Wi-Fi as this PC) and it connects."
+                    if (advice != null) {
+                        Text(advice, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.padding(top = 20.dp)) {
                     Button(onClick = link::syncNow, enabled = !link.syncing) { Text("Sync now") }

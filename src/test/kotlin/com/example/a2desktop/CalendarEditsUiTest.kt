@@ -11,13 +11,16 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.unit.Density
 import com.example.a2desktop.data.CalendarEmojiStore
 import com.example.a2desktop.data.CareSync
+import com.example.a2desktop.data.CustomSupplementStore
 import com.example.a2desktop.data.DesktopStore
 import com.example.a2desktop.data.SkinCareStore
 import com.example.a2desktop.data.VitaminStore
 import com.example.a2desktop.data.sampleSnapshot
 import com.example.a2desktop.link.EditResult
 import com.example.a2desktop.link.EditWriter
+import com.example.a2desktop.link.LINK_FEATURE_ADDED_SUPPLEMENTS
 import com.example.a2desktop.link.LinkAddress
+import com.example.a2desktop.link.LinkCareCommand
 import com.example.a2desktop.link.LinkController
 import com.example.a2desktop.link.LinkEditReply
 import com.example.a2desktop.link.LinkCareRequest
@@ -36,11 +39,19 @@ import com.example.a2desktop.link.LinkTaskUpdate
 import com.example.a2desktop.link.SnapshotSource
 import com.example.a2desktop.link.StoredPairing
 import com.example.a2desktop.theme.A2Theme
+import com.example.a2desktop.logic.AddedSupplement
 import com.example.a2desktop.logic.CareState
+import com.example.a2desktop.logic.CustomContent
+import com.example.a2desktop.logic.CustomDose
 import com.example.a2desktop.logic.EveningKind
+import com.example.a2desktop.logic.Ingredient
+import com.example.a2desktop.logic.Slot
 import com.example.a2desktop.logic.Supplement
+import com.example.a2desktop.logic.VitaminState
 import com.example.a2desktop.ui.A2App
 import com.example.a2desktop.ui.DevMode
+import com.example.a2desktop.ui.EditItemDialog
+import com.example.a2desktop.ui.RepeatItDialog
 import com.example.a2desktop.ui.LEFT_COLUMN_DP
 import com.example.a2desktop.ui.Page
 import java.io.File
@@ -50,6 +61,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
@@ -83,6 +95,9 @@ class CalendarEditsUiTest {
         /** The skin-care and supplements record this phone keeps, or null for an older phone app that doesn't keep one. */
         @Volatile var care: CareState? = null
 
+        /** What this phone app says it can do (see LINK_FEATURE_*): empty for an older one. */
+        @Volatile var features: List<String> = emptyList()
+
         override fun fetch(address: LinkAddress, pairingKey: String): LinkResult {
             val base = sampleSnapshot(today)
             val days = mutableMapOf<Long, MutableSet<Long>>()
@@ -95,6 +110,7 @@ class CalendarEditsUiTest {
                 deviceName = "Test Phone",
                 habitLogs = days.map { (habit, set) -> com.example.a2desktop.link.LinkHabitLog(habit, set.sorted()) },
                 care = care?.toWire(),
+                features = features,
             )
             return LinkResult.Ok(snapshot, json.encodeToString(snapshot))
         }
@@ -128,24 +144,51 @@ class CalendarEditsUiTest {
         }
     }
 
-    private class Rig(val store: DesktopStore, val link: LinkController, val editor: Editor, val scene: ImageComposeScene, val dev: DevMode = DevMode()) {
+    private class Rig(
+        val store: DesktopStore, val link: LinkController, val editor: Editor, val scene: ImageComposeScene, val dev: DevMode = DevMode(),
+        /** A window put over the page by the test itself: the Edit window or Make it repeat, which no longer have the Selected day table to open them from (see [editLink]). */
+        val dialog: androidx.compose.runtime.MutableState<(@androidx.compose.runtime.Composable () -> Unit)?> = androidx.compose.runtime.mutableStateOf(null),
+        val emojis: CalendarEmojiStore = CalendarEmojiStore(null),
+        /** How tall the window is (dp), for [reveal]. */
+        val windowHeight: Int = 860,
+        /** The fake phone, for a test that wants to look at (or change) the record it keeps. */
+        val phone: Phone? = null,
+    ) {
         var time = 0L
+
+        /** The day last picked on the Calendar (the test clicks its cell), so [editLink] knows which day's items it means. */
+        var selectedDay: LocalDate = LocalDate.of(2026, 10, 15)
+    }
+
+    /**
+     * An emoji store for tests that want every row of the sample Upcoming list on screen: a recurring thing stays out of the list until its lead (the bed sheets 2 days, the rent 3, a haircut 4), so here
+     * the ones the tests use show from further ahead. (The tests of the lead itself use a plain store.)
+     */
+    private fun allRowsStore() = CalendarEmojiStore(null).also {
+        for ((title, days) in listOf("Pay rent" to 10, "Change bed sheets" to 6, "Haircut" to 30, "Stretch" to 30, "Quick check" to 30)) it.setLead(title, days)
     }
 
     private fun rig(
-        skin: SkinCareStore = SkinCareStore(null), dev: DevMode = DevMode(), vitamins: VitaminStore = VitaminStore(null), emojis: CalendarEmojiStore = CalendarEmojiStore(null),
+        skin: SkinCareStore = SkinCareStore(null), dev: DevMode = DevMode(), vitamins: VitaminStore = VitaminStore(null), emojis: CalendarEmojiStore = allRowsStore(),
         width: Int = 1360, height: Int = 860, phoneCare: CareState? = null, careSync: CareSync = CareSync(null),
+        vitality: com.example.a2desktop.data.VitalityStore = com.example.a2desktop.data.VitalityStore(null),
+        supplements: CustomSupplementStore = CustomSupplementStore(null), phoneFeatures: List<String> = emptyList(),
     ): Rig {
+        gridWindowHeight = height.toFloat() // the month grid fills the window's height, so where its cells are depends on it (see [cellRect])
         val store = DesktopStore(today)
         val storage = LinkStorage(dir).also { it.savePairing(StoredPairing("192.168.1.23:47321", "ABCDEFGHJKLMNPQRSTUV")) }
-        val phone = Phone(json, today).also { it.care = phoneCare }
+        val phone = Phone(json, today).also { it.care = phoneCare; it.features = phoneFeatures }
         val editor = Editor(phone)
         val link = LinkController(store, storage, phone, CoroutineScope(Job()), Dispatchers.Unconfined, editor = editor)
+        val dialog = androidx.compose.runtime.mutableStateOf<(@androidx.compose.runtime.Composable () -> Unit)?>(null)
         val scene = ImageComposeScene(width = width, height = height, density = Density(1f)) {
-            A2Theme { A2App(store, link, Page.CALENDAR, skinCare = skin, vitamins = vitamins, emojis = emojis, dev = dev, careSync = careSync) }
+            A2Theme {
+                A2App(store, link, Page.CALENDAR, skinCare = skin, vitamins = vitamins, supplements = supplements, emojis = emojis, dev = dev, careSync = careSync, vitality = vitality)
+                androidx.compose.runtime.CompositionLocalProvider(com.example.a2desktop.ui.LocalDevMode provides dev) { dialog.value?.invoke() }
+            }
         }
         scene.render(0)
-        return Rig(store, link, editor, scene, dev)
+        return Rig(store, link, editor, scene, dev, dialog, emojis, windowHeight = height, phone = phone)
     }
 
     private fun Rig.click(at: Offset) = click(at.x, at.y)
@@ -163,13 +206,15 @@ class CalendarEditsUiTest {
                 repeat(3) { time += 50_000_000; scene.render(time) }
                 val bounds = dev.groups[id]?.bounds
                 // Fully inside the scrolling area, not just peeking in: a group cut off by the edge reports only the part
-                // that shows (its bottom exactly on the edge), so keep clear of the edges (24 to 836 here).
-                if (bounds != null && bounds.top >= 30f && bounds.bottom <= 830f) return bounds
+                // that shows (its bottom exactly on the edge), so keep clear of the edges (24 to 836 in the usual 860 dp window; a taller one has more room).
+                if (bounds != null && bounds.top >= 30f && bounds.bottom <= windowHeight - 30f) return bounds
                 // The right-hand column and the left-hand one (Skin care, Supplements) each scroll on their own: wheel over both.
                 scene.sendPointerEvent(PointerEventType.Scroll, Offset(1130f, 300f), scrollDelta = Offset(0f, 3f))
-                scene.sendPointerEvent(PointerEventType.Scroll, Offset(200f, 300f), scrollDelta = Offset(0f, 3f))
+                // The numbered labels of developer mode (which this is on for) swallow the wheel where one sits under the pointer, and the left-hand column has
+                // many small ones (a ! and a tick for each supplement): so try three places down it, one of which is always clear.
+                for (y in listOf(300f, 520f, 740f)) scene.sendPointerEvent(PointerEventType.Scroll, Offset(200f, y), scrollDelta = Offset(0f, 1f))
             }
-            error("could not scroll $id into view")
+            error("could not scroll $id into view (it is at ${dev.groups[id]?.bounds}; the Journal card at ${dev.groups["1.4"]?.bounds}; Vitality ${dev.groups["1.15"]?.bounds}; Habits ${dev.groups["1.6"]?.bounds})")
         } finally {
             if (!wasOn) {
                 dev.toggle()
@@ -177,6 +222,16 @@ class CalendarEditsUiTest {
                 repeat(2) { time += 50_000_000; scene.render(time) }
             }
         }
+    }
+
+    /** [reveal] twice: the second time the page has stopped moving (a card that grew after a press, like the Vitality card's day block, can push the thing found down to where the page has to scroll to it). */
+    private fun Rig.revealSteady(id: String): Rect {
+        // The pointer goes away first: a tooltip left over from the last press (on a button that has moved down since) would sit over where the thing is now.
+        scene.sendPointerEvent(PointerEventType.Move, Offset(2f, 2f))
+        repeat(12) { time += 50_000_000; scene.render(time) }
+        reveal(id)
+        repeat(6) { time += 50_000_000; scene.render(time) }
+        return reveal(id)
     }
 
     /** Scrolls the right-hand page by [notches] wheel notches (positive = down). */
@@ -197,6 +252,8 @@ class CalendarEditsUiTest {
         scene.sendPointerEvent(PointerEventType.Release, at, button = PointerButton.Primary)
         scene.render(time + 16_000_000)
         repeat(12) { time += 50_000_000; scene.render(time) } // let a dialog finish animating
+        // A click on a day of the month grid picks that day: remember which, for editLink (not while a window is over the page: its clicks land on cells too).
+        if (dialog.value == null) generateSequence(LocalDate.of(2026, 9, 28)) { it.plusDays(1) }.take(42).firstOrNull { cellRect(it).contains(at) }?.let { selectedDay = it }
     }
 
     /** Compose's own AWT-to-Compose key conversion (what the real window runs), reached by reflection. */
@@ -360,8 +417,17 @@ class CalendarEditsUiTest {
     /** Developer mode off, with frames to let the number labels go before anything is clicked (until then they would catch the pointer). */
     private fun Rig.devOff() { dev.enabled = false; repeat(2) { time += 50_000_000; scene.render(time) } }
 
-    /** A spot inside the round tick, above the ✓ drawn at its middle: where its fill (or its empty ring's dark) shows. */
-    private fun Rect.fill() = Offset(center.x, center.y - 8f)
+
+    /** How many pixels inside [bounds] are the neon green (0x39FF14) a ticked supplement's tick is drawn in: none on a plain tick, plenty on a lit one. */
+    private fun Rig.neonPixels(bounds: Rect): Int {
+        val picture = bitmap()
+        var count = 0
+        for (y in bounds.top.toInt() until bounds.bottom.toInt()) for (x in bounds.left.toInt() until bounds.right.toInt()) {
+            val c = picture.getColor(x, y)
+            if (c.green() > 200 && c.red() < 140 && (c and 0xFF) < 90) count++
+        }
+        return count
+    }
 
     // The month grid at 1360 x 860 is the middle column (24 + LEFT_COLUMN_DP + 24 = 348 px in, 180 down — under the 64 px top bar — and
     // ends at 836): cells about 74 wide and 104 tall, 6 px apart. [cellRect] works the spots out.
@@ -400,24 +466,35 @@ class CalendarEditsUiTest {
         }
     }
 
-    @Test fun theTickIsAnEmptyRingUntilItIsTickedAndThenSolidGreen() {
+    @Test fun theSkinCareTickIsJustATickLikeTheSupplementsOnesAndLightsNeonGreenOnceTicked() {
         val r = rig()
         try {
-            val empty = r.pixelAt(r.reveal("1.5.5").fill())
-            assertTrue(empty.green() - empty.red() < 30, "not ticked: no green fill yet")
-            r.click(r.reveal("1.5.5").center)
-            val ticked = r.pixelAt(r.reveal("1.5.5").fill())
-            assertTrue(ticked.green() - ticked.red() > 60, "ticked: solid green")
-            r.click(r.reveal("1.5.5").center)
-            val again = r.pixelAt(r.reveal("1.5.5").fill())
-            assertTrue(again.green() - again.red() < 30, "and empty again once the tick is taken back")
+            val tick = r.reveal("1.5.5")
+            assertEquals(0, r.neonPixels(tick), "not ticked: a plain tick, nothing lit")
+            // No circle round it (the round one it replaced had a ring and a fill): the middle of each side of its square is the card's own colour, as the corner is.
+            fun noCircle(what: String) {
+                r.scene.sendPointerEvent(PointerEventType.Move, Offset(5f, 400f)) // the pointer off the tick: no hover shading on it
+                repeat(3) { r.time += 50_000_000; r.scene.render(r.time) }
+                val corner = r.pixelAt(Offset(tick.left + 1f, tick.top + 1f))
+                fun same(a: Int, b: Int) = listOf(16, 8, 0).all { kotlin.math.abs(((a shr it) and 0xFF) - ((b shr it) and 0xFF)) <= 4 }
+                assertTrue(same(corner, r.pixelAt(Offset(tick.left + 0.5f, tick.center.y))), "$what: no ring at the left edge")
+                assertTrue(same(corner, r.pixelAt(Offset(tick.right - 0.5f, tick.center.y))), "$what: no ring at the right edge")
+                assertTrue(same(corner, r.pixelAt(Offset(tick.center.x, tick.top + 0.5f))), "$what: no ring along the top")
+                assertTrue(same(corner, r.pixelAt(Offset(tick.center.x, tick.top + 3f))), "$what: and no fill inside it (above the ✓, clear of its glow)")
+            }
+            noCircle("not ticked")
+            r.click(tick.center)
+            assertTrue(r.neonPixels(r.reveal("1.5.5")) > 20, "ticked: the tick is neon green")
+            noCircle("ticked")
+            r.click(tick.center)
+            assertEquals(0, r.neonPixels(r.reveal("1.5.5")), "and a plain tick again once it is taken back")
         } finally {
             r.scene.close()
         }
     }
 
     @Test fun theDailyCheckInIsGoneAndTonightsTickIsInTheSkinCareCard() {
-        val r = rig()
+        val r = rig(height = 1000) // a little taller than the usual 860: the morning shot's mix line (2026-11-29) made the Supplements card longer, so the Skin care card under it ends just past the usual window
         try {
             r.reveal("1.5") // the Habits and Tasks cards are above it now, so scroll the Skin care card into view
             r.devOn()
@@ -437,30 +514,70 @@ class CalendarEditsUiTest {
         try {
             r.click(oct12Cell)
             assertFalse(skin.log.doneOn(oct12))
-            r.click(r.reveal("1.5.6").center) // the tick of the 12th's row, shown at the top of the card
+            r.click(r.reveal("1.5.6.1").center) // the tick of the 12th's row: the card is round the day pressed, so it is the middle row (last night, the 14th, is two rows below it, with its own tick, PC1.5.6)
             assertTrue(skin.log.doneOn(oct12), "the evening is recorded for the 12th")
             assertFalse(skin.log.doneOn(today), "and nothing else")
-            r.click(r.reveal("1.5.6").center) // and taken back again
+            r.click(r.reveal("1.5.6.1").center) // and taken back again
             assertFalse(skin.log.doneOn(oct12))
         } finally {
             r.scene.close()
         }
     }
 
-    @Test fun aDayBeforeConfirmingBeganAndADayStillToComeHaveNoTickOfTheirOwn() {
-        val skin = skinStartedOn(LocalDate.of(2026, 10, 5), LocalDate.of(2026, 10, 14))
-        val r = rig(skin)
+    @Test fun theCardFollowsTheDayPressedOnTheCalendarAndAlwaysHasFiveRowsRoundIt() {
+        val skin = skinStartedOn(LocalDate.of(2026, 10, 5), LocalDate.of(2026, 10, 6))
+        val r = rig(skin, height = 1300) // tall: the Journal card is above the Skin care card in the left column now, so the whole column is in view
         try {
-            r.click(oct5Cell) // the 5th, before confirming began: unticked days then count as followed, so nothing to tick
+            r.click(cellRect(LocalDate.of(2026, 10, 14)).center) // last night
+            r.reveal("1.5") // scroll the whole Skin care card into view
+            r.devOn()
+            assertTrue("1.5.6" in r.dev.groups && "1.5.6.1" !in r.dev.groups, "last night is one of the rows, with its own tick PC1.5.6 (the day it is on is not an older one)")
+            assertTrue("1.5.7.5" in r.dev.groups && "1.5.7.6" !in r.dev.groups, "five rows: the two nights before last night, last night, tonight and the one after")
+            r.devOff()
+            r.click(cellRect(LocalDate.of(2026, 10, 12)).center) // an older day: the card moves to it
+            r.reveal("1.5")
+            r.devOn()
+            assertTrue("1.5.7.5" in r.dev.groups && "1.5.7.6" !in r.dev.groups, "still five rows, now round the 12th (the 10th to the 14th): no extra row at the top any more")
+            assertTrue("1.5.6.1" in r.dev.groups, "the 12th is the middle row and has its own tick, PC1.5.6.1 (the 12th was a night with something on)")
+            assertTrue("1.5.6" in r.dev.groups && "1.5.5" !in r.dev.groups, "last night (the 14th) is still the fifth row, but tonight is not in the card now")
+            assertTrue("1.5.16" in r.dev.groups, "and the card says which day it is on, as the Supplements card does")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun theCardsDayLabelSaysTodayOrTheDayPressedAndItGoesBackWhenTodayIsPressed() {
+        val skin = skinStartedOn(LocalDate.of(2026, 10, 5), LocalDate.of(2026, 10, 6))
+        val r = rig(skin, height = 1300)
+        try {
+            r.reveal("1.5")
+            val today = r.reveal("1.5.16")
+            r.click(cellRect(LocalDate.of(2026, 10, 12)).center)
+            val label = r.reveal("1.5.16")
+            assertTrue(label.width > today.width + 12f, "the label is longer than TODAY now: it names the 12th (${label.width} px against ${today.width})")
+            r.click(cellRect(LocalDate.of(2026, 10, 15)).center) // pressing today's cell
+            val back = r.reveal("1.5.16")
+            assertEquals(today.width, back.width, 2f, "and it says TODAY again")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun aDayStillToComeHasNoTickOfItsOwnAndTheCardMovesToIt() {
+        val skin = skinStartedOn(LocalDate.of(2026, 10, 5), LocalDate.of(2026, 10, 14))
+        val r = rig(skin, height = 1300) // tall: the Journal card is above the Skin care card in the left column now, so the whole column is in view
+        try {
+            r.click(oct5Cell) // the 5th, the first day of the routine: the card is on it, with only the evenings the routine has a plan for (the 5th, 6th and 7th)
             r.reveal("1.5") // scroll the Skin care card into view (the Habits and Tasks cards are above it), so every row it has is on screen
             r.devOn()
-            assertTrue("1.5.6" !in r.dev.groups, "no tick for a day before confirming began")
+            assertTrue("1.5.7.3" in r.dev.groups && "1.5.7.4" !in r.dev.groups, "three rows: nothing is planned before the day the routine began")
+            assertTrue("1.5.5" !in r.dev.groups && "1.5.6" !in r.dev.groups, "and tonight and last night are not in the card now")
             r.devOff()
             r.click(oct27Cell) // twelve days from now
             r.reveal("1.5")
             r.devOn()
-            assertTrue("1.5.6" !in r.dev.groups, "no tick for a day still to come")
-            assertTrue("1.5.5" in r.dev.groups, "tonight's tick is still there")
+            assertTrue(r.dev.groups.keys.none { it == "1.5.5" || it == "1.5.6" || it.startsWith("1.5.6.") }, "no tick for a day still to come, and none for tonight or last night, which are not in the card")
+            assertTrue("1.5.7.5" in r.dev.groups && "1.5.7.6" !in r.dev.groups, "five evenings round the 27th, each with its pencil")
             assertTrue(skin.log.eveningsDone.isEmpty() && skin.log.glycolicNights.isEmpty(), "nothing was recorded")
         } finally {
             r.scene.close()
@@ -492,7 +609,8 @@ class CalendarEditsUiTest {
         try {
             r.devOn()
             assertTrue("1.5.5" !in r.dev.groups, "tonight is a rest night, so no tick")
-            (1..7).forEach { assertTrue("1.5.7.$it" in r.dev.groups, "a pencil on row $it") }
+            (1..5).forEach { assertTrue("1.5.7.$it" in r.dev.groups, "a pencil on row $it") } // the two nights before, tonight and the two evenings after it
+            assertTrue("1.5.7.6" !in r.dev.groups, "and no sixth row: the card shows no more than that")
             val pencil = r.dev.groups["1.5.7.1"]!!.bounds
             val rowTwo = r.dev.groups["1.5.7.2"]!!.bounds
             assertEquals(pencil.left, rowTwo.left, 0.5f, "the pencils line up down the card")
@@ -617,6 +735,7 @@ class CalendarEditsUiTest {
 
     private val oct26 = LocalDate.of(2026, 10, 26)
     private val oct15 = LocalDate.of(2026, 10, 15)
+    private val oct14 = LocalDate.of(2026, 10, 14)
     private val oct16 = LocalDate.of(2026, 10, 16)
     private val oct17 = LocalDate.of(2026, 10, 17)
     private val oct18 = LocalDate.of(2026, 10, 18)
@@ -625,15 +744,8 @@ class CalendarEditsUiTest {
     private val oct28 = LocalDate.of(2026, 10, 28)
     private val oct30 = LocalDate.of(2026, 10, 30)
 
-    /** The titles of the rows in the Selected day card's table right now (read from the sample data's day, not from the screen). */
-    private fun Rig.tableRows(): Int {
-        devOn()
-        try {
-            return generateSequence(1) { it + 1 }.takeWhile { "1.4.6.$it" in dev.groups }.count()
-        } finally {
-            devOff()
-        }
-    }
+    /** How many things are on the day last picked: what the Selected day table (PC1.4.6, gone since the Journal redesign) used to list, worked out from the same data ([CalendarEmojiStore.itemsOn]), which the month grid still draws from. */
+    private fun Rig.tableRows(): Int = emojis.itemsOn(selectedDay, store.events, store.upcoming, today, store.workSchedule).size
 
     private fun Rig.select(date: LocalDate) = click(cellRect(date).center)
 
@@ -653,29 +765,6 @@ class CalendarEditsUiTest {
             assertEquals(0, r.tableRows(), "the 18th: nothing is scheduled")
             r.select(today)
             assertEquals(2, r.tableRows(), "and back to today")
-        } finally {
-            r.scene.close()
-        }
-    }
-
-    @Test fun aDayWithNothingOnItIsJustOneShortLine() {
-        val r = rig()
-        try {
-            r.select(oct18)
-            r.devOn()
-            val table = r.dev.groups.getValue("1.4.6").bounds
-            assertTrue(table.height < 40f, "\"Nothing scheduled\" is a single line (${table.height} dp)")
-            r.devOff()
-            r.select(oct17) // one row: its own height, with no "Nothing scheduled" line above it
-            r.devOn()
-            val one = r.dev.groups.getValue("1.4.6").bounds.height
-            assertTrue(one in 36f..58f, "one row of the table is about 46 dp tall ($one dp)")
-            r.devOff()
-            r.select(today) // two rows
-            r.devOn()
-            val two = r.dev.groups.getValue("1.4.6").bounds.height
-            assertTrue(two > one + 30f && two < 2 * one + 4f, "two things make it two rows tall ($two dp against $one dp for one)")
-            r.devOff()
         } finally {
             r.scene.close()
         }
@@ -714,7 +803,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun aRepeatingItemsEmojiIsOnEachOfItsDaysInTheMonthGridAndNotBetween() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             val none30 = r.bitmap().middleOf(oct30)
@@ -731,54 +820,327 @@ class CalendarEditsUiTest {
         }
     }
 
-    @Test fun anEventTappedInTheTableCanChangeItsEmojiAndTheMonthGridFollows() {
-        val emojis = CalendarEmojiStore(null)
+    // ---- the Journal card (it was the Tasks card): Add task and the date, habits, the Recurring row, then the Upcoming list ----
+
+    @Test fun theJournalCardHasAddTaskAtTheLeftAndTheDateAtTheRightThenHabitsAndTheToDoListIsItsOwnCardWithTheRecurringRowAtItsBottomAndNoTable() {
+        val dev = DevMode().also { it.enabled = true }
+        val r = rig(dev = dev, height = 1700)
+        try {
+            repeat(4) { r.time += 50_000_000; r.scene.render(r.time) }
+            val g = r.dev.groups
+            assertTrue("1.4.6" !in g && g.keys.none { it.startsWith("1.4.6.") }, "the Events and tasks table (PC1.4.6) is gone")
+            val card = g.getValue("1.4").bounds
+            val add = g.getValue("1.4.5").bounds
+            val date = g.getValue("1.4.2").bounds
+            val habits = g.getValue("1.4.3").bounds
+            val recurring = g.getValue("1.4.9").bounds
+            val upcoming = g.getValue("1.4.7").bounds
+            val upcomingCard = g.getValue("1.16").bounds
+            assertEquals(add.center.y, date.center.y, 22f, "Add task and the date are on one row")
+            assertTrue(add.right < date.left, "Add task at the left, the date at the right")
+            assertTrue(date.right <= card.right && add.left >= card.left, "inside the card")
+            assertTrue(date.bottom <= habits.top && habits.bottom <= card.bottom, "the date, then the habits, inside the Journal card")
+            assertTrue(recurring.left >= upcomingCard.left && recurring.right <= upcomingCard.right && recurring.top >= upcoming.top && recurring.bottom <= upcomingCard.bottom, "the Recurring row is at the bottom of the To do card (2026-12-01), not in the Journal card")
+            assertTrue(upcoming.left >= upcomingCard.left && upcoming.right <= upcomingCard.right && upcoming.top >= upcomingCard.top, "the To do list is in its own card (PC1.16), not in the Journal card")
+            assertTrue(upcomingCard.left >= card.right, "which is in the right-hand column, the Journal in the left")
+            assertTrue(add.top - card.top < 70f, "the Add task row is right under the title (${add.top - card.top} dp below the card's top): the table that sat there is gone")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun theToDoCardHasADropDownForTheWholeListAndAPlusForAnEvent() {
+        val r = rig(emojis = CalendarEmojiStore(null), height = 1700)
+        try {
+            fun rows(): Int { r.devOn(); try { return r.dev.groups.keys.count { Regex("""1\.4\.7\.\d+""").matches(it) } } finally { r.devOff() } }
+            r.reveal("1.4.7")
+            val before = rows()
+            r.click(r.reveal("1.4.16").center)
+            val after = rows()
+            assertTrue(after > before, "the drop-down adds what is resting (and far-off) under Later: $before rows, then $after")
+            r.devOn()
+            assertTrue("1.4.17" in r.dev.groups, "the + that adds an event is at the bottom of the card")
+            assertTrue(r.dev.groups.getValue("1.4.17").bounds.bottom <= r.dev.groups.getValue("1.16").bounds.bottom, "inside the To do card")
+            r.devOff()
+            r.click(r.reveal("1.4.17").center)
+            r.devOn()
+            assertTrue("1.4.17.1" in r.dev.groups, "the Add an event window opens")
+            r.devOff()
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun theRecurringRowHasOneButtonForEachRepeatingThingSoonestDueFirst() {
+        val dev = DevMode().also { it.enabled = true }
+        val r = rig(dev = dev, height = 1700)
+        try {
+            repeat(4) { r.time += 50_000_000; r.scene.render(r.time) }
+            // The sample phone repeats three things: Water plants (Weekly, due today), Change bed sheets (Every 2 weeks, tomorrow) and Pay rent (Every 1 month, the 21st).
+            val g = r.dev.groups
+            val buttons = (1..4).map { g["1.4.9.$it"]?.bounds }
+            assertTrue(buttons[0] != null && buttons[1] != null && buttons[2] != null && buttons[3] == null, "three buttons: ${buttons.map { it != null }}")
+            val row = g.getValue("1.4.9").bounds
+            buttons.take(3).forEach { assertTrue(it!!.left >= row.left && it.right <= row.right, "inside the row") }
+            assertTrue(buttons[0]!!.right <= buttons[1]!!.left && buttons[1]!!.right <= buttons[2]!!.left, "going sideways, soonest due first")
+            assertEquals(buttons[0]!!.top, buttons[2]!!.top, 1f, "one line")
+            assertTrue(g.getValue("1.4.9").bounds.top >= g.getValue("1.4.3").bounds.bottom, "just below the habits")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun pressingARecurringEmojiMarksItDoneOnTheSelectedDayAndPressingItAgainTakesThatBack() {
+        val emojis = allRowsStore().also { it.setEmoji("Water plants", "💧") }
         val r = rig(emojis = emojis)
         try {
-            val before = r.bitmap().middleOf(oct17)
-            r.select(oct17)
-            r.click(r.reveal("1.4.6.1").let { Offset(it.left + 14f, it.center.y) }) // the dentist's emoji slot
-            r.click(PICKER_SEARCH); r.type("tooth")
-            r.click(PICKER_FIRST)
-            assertEquals("🦷", emojis.emojiFor("Dentist"))
-            assertTrue(r.bitmap().middleOf(oct17) - before > 2000, "the tooth is on the 17th in the month grid")
-            assertTrue(r.editor.sent.isEmpty(), "and the phone was not asked anything")
+            assertNull(emojis.doneOn("Water plants", today))
+            r.click(r.reveal("1.4.9.1").center) // Water plants
+            assertEquals(today, emojis.doneOn("Water plants", today), "done today, the day selected")
+            r.click(r.reveal("1.4.9.1").center)
+            assertNull(emojis.doneOn("Water plants", today), "and taken back")
+            r.select(oct12) // an earlier day: it is recorded on THAT day
+            r.click(r.reveal("1.4.9.1").center)
+            assertEquals(oct12, emojis.doneOn("Water plants", today), "done on the 12th, the day selected")
+            r.click(r.reveal("1.4.9.1").center)
+            r.select(oct28) // a day still to come: done today instead, as the Upcoming list's tick does
+            r.click(r.reveal("1.4.9.1").center)
+            assertEquals(today, emojis.doneOn("Water plants", today), "a day still to come can't be done yet: it is done today")
+            assertTrue(r.editor.sent.isEmpty(), "the phone isn't told")
         } finally {
             r.scene.close()
         }
     }
 
-    @Test fun theDateComesFirstThenTheTableThenTheHabits() {
-        val dev = DevMode().also { it.enabled = true }
-        val r = rig(dev = dev)
+    @Test fun theJournalCardPicture() {
+        val emojis = allRowsStore().also { it.setEmoji("Water plants", "💧"); it.setEmoji("Change bed sheets", "🛏️"); it.setEmoji("Pay rent", "🏠") }
+        val r = rig(emojis = emojis, height = 2000) // tall, so the whole card is in the picture
         try {
-            repeat(4) { r.time += 50_000_000; r.scene.render(r.time) }
-            val card = r.dev.groups.getValue("1.4").bounds
-            val table = r.dev.groups.getValue("1.4.6").bounds
-            val habits = r.dev.groups.getValue("1.4.3").bounds
-            val buttons = r.dev.groups.getValue("1.4.5").bounds
-            assertTrue(table.top > card.top + 20f, "the date heads the card, the table is under it")
-            assertTrue(habits.top >= table.bottom, "the habits are under the table")
-            assertTrue(buttons.top >= habits.bottom, "then the Add task button")
-            assertTrue(table.left >= card.left && table.right <= card.right && habits.right <= card.right, "all inside the card")
+            r.click(r.reveal("1.4.9.1").center) // Water plants: done today
+            java.io.File("build/test-shots").also { it.mkdirs() }.resolve("journal_card.png").writeBytes(org.jetbrains.skia.Image.makeFromBitmap(r.bitmap()).encodeToData(org.jetbrains.skia.EncodedImageFormat.PNG)!!.bytes)
+        } finally {
+            r.scene.close()
+        }
+    }
+    @Test fun aRecurringEmojiIsLitOnlyOnTheDayItWasDoneOnNotOnTheDaysAfter() {
+        val emojis = allRowsStore().also { it.setEmoji("Water plants", "💧") }
+        val r = rig(emojis = emojis)
+        try {
+            fun lit(): Boolean {
+                val box = r.reveal("1.4.9.1")
+                val c = r.pixelAt(Offset(box.left + 4f, box.center.y))
+                return ((c shr 16) and 0xFF) + (c and 0xFF) > 150 // the lilac fill of a lit one; the unlit square is the faint white fill
+            }
+            assertFalse(lit(), "not done: not lit")
+            r.select(oct12)
+            r.click(r.reveal("1.4.9.1").center) // done on the 12th
+            assertEquals(oct12, emojis.doneOn("Water plants", today))
+            assertTrue(lit(), "lit on the 12th, the day it was done")
+            r.select(oct14)
+            assertFalse(lit(), "not lit on the 14th: the tick of the 12th is not shown as pressed on a later day")
+            r.select(today)
+            assertFalse(lit(), "nor today")
+            r.select(oct28) // a day still to come: pressing would record today, so it is lit only if it was done today
+            assertFalse(lit(), "nor a day still to come")
+            r.select(oct12)
+            assertTrue(lit(), "and lit again when you go back to the 12th")
+            assertEquals(oct12, emojis.doneOn("Water plants", today), "going back and forth changes nothing")
+            // Pressed on another day while it is not lit there: it is now recorded on THAT day.
+            r.select(oct14)
+            r.click(r.reveal("1.4.9.1").center)
+            assertEquals(oct14, emojis.doneOn("Water plants", today), "done on the 14th now (the day moved from the 12th)")
+            assertTrue(lit(), "lit on the 14th")
+            r.select(oct12)
+            assertFalse(lit(), "and no longer on the 12th")
+            assertTrue(r.editor.sent.isEmpty(), "the phone isn't told")
         } finally {
             r.scene.close()
         }
     }
 
-    @Test fun theCardStaysTidyInASmallerWindow() {
-        val dev = DevMode().also { it.enabled = true }
-        val r = rig(dev = dev, width = 1100, height = 700)
+
+    @Test fun aBonusThingDoneOnADayPutsItsEmojiInThatDaysCellLikeADoneEvent() {
+        fun grid(vitality: com.example.a2desktop.data.VitalityStore): org.jetbrains.skia.Bitmap {
+            val r = rig(vitality = vitality)
+            try {
+                r.devOn()
+                val g = r.dev.groups["1.2"]!!.bounds
+                r.devOff()
+                val bmp = r.bitmap()
+                // Just the month grid, as a small picture of its own.
+                val out = org.jetbrains.skia.Bitmap().also { it.allocN32Pixels(g.width.toInt(), g.height.toInt()) }
+                val canvas = org.jetbrains.skia.Canvas(out)
+                canvas.drawImageRect(org.jetbrains.skia.Image.makeFromBitmap(bmp), org.jetbrains.skia.Rect.makeLTRB(g.left, g.top, g.right, g.bottom), org.jetbrains.skia.Rect.makeWH(out.width.toFloat(), out.height.toFloat()))
+                return out
+            } finally {
+                r.scene.close()
+            }
+        }
+        val plain = com.example.a2desktop.data.VitalityStore(null).also { it.addBonus("Sauna", "🧖") }
+        val done = com.example.a2desktop.data.VitalityStore(null).also { it.addBonus("Sauna", "🧖"); it.toggleDone(it.bonus.single().id, today) }
+        val a = grid(plain)
+        val b = grid(done)
+        var different = 0
+        for (y in 0 until a.height) for (x in 0 until a.width) if (a.getColor(x, y) != b.getColor(x, y)) different++
+        assertTrue(different > 20, "the day it was done has the sauna in its cell: $different pixels differ")
+    }
+
+    @Test fun theBonusButtonOnTheVitalityCardTicksTheSelectedDayOrTodayWhenThatDayIsStillToCome() {
+        val vitality = com.example.a2desktop.data.VitalityStore(null).also { it.addBonus("Sauna", "🧖") }
+        val id = vitality.bonus.single().id
+        fun done(day: LocalDate) = vitality.isDone(vitality.bonus.single(), day)
+        val r = rig(vitality = vitality)
         try {
-            repeat(4) { r.time += 50_000_000; r.scene.render(r.time) }
-            val card = r.dev.groups.getValue("1.4").bounds
-            val table = r.dev.groups.getValue("1.4.6").bounds
-            val row = r.dev.groups.getValue("1.4.6.1").bounds
-            assertTrue(card.right in 1040f..(1100f - 24f), "the card still ends at the page's right edge (${card.right})")
-            assertTrue(table.width > 300f && row.width == table.width, "its rows are as wide as the table (${row.width} of ${table.width})")
-            assertTrue(r.dev.groups.getValue("1.4.5").bounds.bottom < 700f, "and the day, its habits and the Add task button fit in the shorter window")
+            r.click(r.revealSteady("1.15.13.1").center)
+            assertTrue(done(today), "on the day selected, which starts as today")
+            r.click(r.revealSteady("1.15.13.1").center)
+            assertFalse(done(today), "pressed again it is taken back")
+            r.click(oct12Cell)
+            r.click(r.revealSteady("1.15.13.1").center)
+            assertTrue(done(LocalDate.of(2026, 10, 12)), "an earlier day selected: that day")
+            assertFalse(done(today))
+            vitality.toggleDone(id, LocalDate.of(2026, 10, 12))
+            r.click(oct27Cell)
+            r.click(r.revealSteady("1.15.13.1").center)
+            assertTrue(done(today), "a day still to come can't be ticked: today")
+            assertFalse(done(LocalDate.of(2026, 10, 27)))
+            r.devOn()
+            assertTrue("1.15.32.2" in r.dev.groups, "and the card says what is needed (the sample list has things due)")
+            r.devOff()
         } finally {
             r.scene.close()
+        }
+    }
+
+    @Test fun theVitalityCardsTilesAreThereMoreInformationStartsClosedAndItsPointsButtonsChangeWhatIsKept() {
+        val vitality = com.example.a2desktop.data.VitalityStore(null)
+        val vitamins = VitaminStore(null).also { it.ensureStarted(today.minusDays(5)) }
+        val r = rig(vitality = vitality, vitamins = vitamins)
+        try {
+            r.reveal("1.15.31") // the score tiles are on the card
+            val bar = r.reveal("1.15.16")
+            r.devOn()
+            assertFalse("1.15.16.1" in r.dev.groups, "More information starts closed: no notes under the bar")
+            r.devOff()
+            r.click(bar.center)
+            val plus = r.reveal("1.15.16.1.2")
+            assertTrue(vitality.points.isEmpty(), "nothing is changed until a button is pressed")
+            r.click(plus.center)
+            assertEquals(1, vitality.points.size, "one supplement now has its own points: ${vitality.points}")
+            r.click(r.reveal("1.15.16.99").center)
+            assertTrue(vitality.points.isEmpty(), "'Use the usual' puts them back")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun theGearOpensTheHabitPointsWindowAndPlusAndMinusGiveTheFirstHabitItsPoints() {
+        val vitality = com.example.a2desktop.data.VitalityStore(null)
+        val r = rig(vitality = vitality)
+        try {
+            val habit = r.store.habits.first { !it.isStreak }
+            r.click(r.reveal("1.15.4").center)
+            r.devOn()
+            val plus = assertNotNull(r.dev.groups["1.15.5.1.2"], "the window has a + on the first habit (have ${r.dev.groups.keys.filter { it.startsWith("1.15.5") }})").bounds
+            r.devOff()
+            r.click(plus.center)
+            r.click(plus.center)
+            assertEquals(2, vitality.habitPoints(habit, r.store.habits), "two presses of + on an unscored habit: a good habit worth 2")
+            r.devOn()
+            val minus = r.dev.groups.getValue("1.15.5.1.1").bounds
+            r.devOff()
+            repeat(4) { r.click(minus.center) }
+            assertEquals(-2, vitality.habitPoints(habit, r.store.habits), "four presses of − from 2: down through 0 to −2, a bad habit")
+            assertTrue(vitality.isBad(habit, r.store.habits))
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun theJellyPhoneOnThePhoneButtonGlowsGreenWhileThePhoneAnswers() {
+        val r = rig()
+        try {
+            fun glowAround(): Int {
+                r.devOn()
+                // The icon is 22 dp now; the ring of neon round the whole Phone button (2026-11-26) and its glow count too, so look a little outside the icon.
+                val box = assertNotNull(r.dev.groups["0.8"], "the jelly phone is on the Phone button (have ${r.dev.groups.keys.filter { it.startsWith("0.") }})").bounds.inflate(14f)
+                r.devOff()
+                val bmp = r.bitmap()
+                var n = 0
+                // (Kept inside the picture: a pixel read outside it is a crash in the native drawing library, not a test failure.)
+                for (y in box.top.toInt().coerceAtLeast(0) until box.bottom.toInt().coerceAtMost(bmp.height)) for (x in box.left.toInt().coerceAtLeast(0) until box.right.toInt().coerceAtMost(bmp.width)) {
+                    val c = bmp.getColor(x, y)
+                    if (((c shr 8) and 0xFF) - ((c shr 16) and 0xFF) > 40) n++
+                }
+                return n
+            }
+            r.link.syncNow()
+            repeat(4) { r.time += 50_000_000; r.scene.render(r.time) }
+            assertTrue(r.link.reachable, "the phone answered")
+            val glow = glowAround()
+            assertTrue(glow > 150, "the neon glow is behind and round the phone while it answers: $glow green pixels")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    // (The test of the habit neon ring that stood here went with the ring: a day's habits are now two neon lines inside its cell — see NeonLinesUiTest.)
+
+    @Test fun aRecurringEmojiIsInFullColourOnceDoneAndShadedBefore() {
+        val emojis = allRowsStore().also { it.setEmoji("Water plants", "💧") }
+        val r = rig(emojis = emojis)
+        try {
+            val box = r.reveal("1.4.9.1")
+            val before = r.bitmap()
+            fun fill(bitmap: org.jetbrains.skia.Bitmap, at: Rect): Int = bitmap.getColor((at.left + 4f).toInt(), at.center.y.toInt())
+            r.click(box.center)
+            // Ticking adds a line to the Vitality card's day detail (the recurring thing done on time), which moves what is under it: find the button again.
+            val boxAfter = r.reveal("1.4.9.1")
+            val after = r.bitmap()
+            val a = fill(before, box)
+            val b = fill(after, boxAfter)
+            // Done: a filled lilac square (the primary colour at 30%) with an outline; before: just the faint white fill.
+            assertTrue((b shr 16 and 0xFF) + (b and 0xFF) > (a shr 16 and 0xFF) + (a and 0xFF) + 20, "the square is filled once it is done")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun anUpcomingRowSaysInWordsWhenItWasLastDoneAndARecurringOneIsDimUntilItsDayAndFullOnIt() {
+        // Water plants was last done on the 8th (an earlier occurrence), so its row says so — in words, with no date; the current one (due today) is not done yet.
+        val emojis = CalendarEmojiStore(null).also { it.complete("Water plants", today.minusDays(7), LocalDate.of(2026, 10, 8)) }
+        val plain = rig(emojis = CalendarEmojiStore(null))
+        val r = rig(emojis = emojis, dev = DevMode().also { it.enabled = true })
+        try {
+            // The Upcoming list is below the Vitality and Habits cards, so scroll it into view first.
+            val withLast = r.reveal("1.4.7.1").height
+            val without = run {
+                plain.devOn()
+                plain.reveal("1.4.7.1").height
+            }
+            assertTrue(withLast > without + 8f, "a line under the title: \"last done 7 days ago\" ($withLast dp against $without dp for a row that was never done)")
+            // Change bed sheets repeats every two weeks and is due tomorrow, so it is inside its lead of two days: drawn dim. Water plants is due today: full strength.
+            fun title(rig: Rig, row: String): Int {
+                val box = rig.reveal(row)
+                val bitmap = rig.bitmap()
+                var best = 0
+                for (y in box.top.toInt() until box.bottom.toInt()) for (x in (box.left + 40f).toInt() until (box.left + 140f).toInt()) {
+                    val c = bitmap.getColor(x, y)
+                    best = maxOf(best, (c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF)
+                }
+                return best
+            }
+            r.devOff()
+            val today = title(r, "1.4.7.1")
+            val tomorrow = title(r, "1.4.7.2")
+            assertTrue(today >= 190, "a row due today is plain text ($today)")
+            assertTrue(tomorrow < today - 25, "a recurring one due tomorrow is dimmer ($tomorrow against $today)")
+            r.select(oct16)
+            val dayItself = title(r, "1.4.7.2")
+            assertTrue(dayItself > tomorrow + 20, "with the day it is due on selected it is plain text ($dayItself, was $tomorrow)")
+        } finally {
+            r.scene.close()
+            plain.scene.close()
         }
     }
 
@@ -840,7 +1202,7 @@ class CalendarEditsUiTest {
     // is at (524, 477) and "Add task" at (895, 641); on a form for a day to come there is no button.
 
     @Test fun anEventWhoseTitleIsAlreadyUpcomingIsNotAddedAgainAsATaskAndCanBeMarkedDoneOnTheDayInstead() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f))
@@ -856,7 +1218,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun markingItDoneOnAnEarlierDayRecordsThatDayNotToday() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             val oct12 = LocalDate.of(2026, 10, 12)
@@ -871,7 +1233,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun onADayStillToComeTheDuplicateIsRefusedAndThereIsNothingToMarkDone() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(oct27Cell)
@@ -887,7 +1249,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun aTaskWhoseNameIsAlreadyUpcomingIsNotAddedAgainEither() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f)) // Add task
@@ -903,7 +1265,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun tappingTheFrequentHaircutEmojiWhenAHaircutIsAlreadyUpcomingMarksThatOneDoneInsteadOfAddingAnother() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Haircut", "✂️") }
+        val emojis = allRowsStore().also { it.setEmoji("Haircut", "✂️") }
         val r = rig(emojis = emojis)
         try {
             val oct20 = LocalDate.of(2026, 10, 20)
@@ -929,7 +1291,28 @@ class CalendarEditsUiTest {
     //  - after Delete: for an event "Keep it" (765, 493) and "Delete" (840, 493); for a task "Delete" (902, 503).
     // Typing goes to the end of the box when it is clicked at its right-hand end (x 900).
 
-    private fun Rig.editLink(group: String) = click(reveal("$group.2").center) // the small pen at the right of a row
+    /**
+     * Opens the window the small pen at the right of a row of the Selected day table used to open — the table is gone (the Journal card has no list of the day's events and tasks), but the windows
+     * are still the ones the Upcoming list's pens open, so they are tested by putting them over the page here: [group] is "1.4.6.N", the N-th thing on the day last picked (what the
+     * table listed, worked out from the same data), and it opens the Edit window for it, or Make it repeat for a tick kept only on this PC.
+     */
+    private fun Rig.editLink(group: String) {
+        if (!group.startsWith("1.4.6.")) { // a row of the Upcoming list (1.4.7.N) still has its own pen
+            click(reveal("$group.2").center)
+            return
+        }
+        val n = group.substringAfterLast('.').toInt()
+        val item = emojis.itemsOn(selectedDay, store.events, store.upcoming, today, store.workSchedule)[n - 1]
+        dialog.value = {
+            val ref = item.ref
+            if (ref != null) {
+                EditItemDialog(ref, store, link, emojis, emptyList()) { dialog.value = null }
+            } else if (item.repeatable) {
+                RepeatItDialog(item.title, selectedDay, today, link, emojis, store.upcoming, store.workSchedule) { dialog.value = null }
+            }
+        }
+        repeat(14) { time += 50_000_000; scene.render(time) }
+    }
 
     @Test fun editingAnEventSendsAnUpdateForThatEventsIdAndLeavesItsUnknownRepeatAlone() {
         val r = rig()
@@ -1101,12 +1484,14 @@ class CalendarEditsUiTest {
     }
 
     @Test fun renamingCarriesTheEmojiAndTheDoneTickToTheNewTitle() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Water plants", "💧") }
+        val emojis = allRowsStore().also { it.setEmoji("Water plants", "💧") }
         val oct12 = LocalDate.of(2026, 10, 12)
-        emojis.complete("Water plants", today, on = oct12) // ticked off on the 12th: it leaves the table, but stays in the Upcoming card
         val r = rig(emojis = emojis)
         try {
             r.editLink("1.4.7.1")
+            // Ticked off on the 12th once its window is open (a ticked-off row leaves the Upcoming list, so the window could not be opened from it afterwards).
+            emojis.complete("Water plants", today, on = oct12)
+            repeat(3) { r.time += 50_000_000; r.scene.render(r.time) }
             r.click(900f, 349f); r.type(" now") // (the window of something already done is shorter: its "Mark as done" part is one line)
             r.click(906f, 647f)
             assertEquals("💧", emojis.emojiFor("Water plants now"), "the emoji comes along")
@@ -1118,12 +1503,13 @@ class CalendarEditsUiTest {
     }
 
     @Test fun renamingAnEventAlsoCarriesTheEmojiAndTheDoneTick() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Dentist", "🦷") }
+        val emojis = allRowsStore().also { it.setEmoji("Dentist", "🦷") }
         val oct12 = LocalDate.of(2026, 10, 12)
-        emojis.complete("Dentist", oct17, on = oct12)
         val r = rig(emojis = emojis)
         try {
             r.editLink("1.4.7.3") // Dentist, the third upcoming item (after Water plants and Change bed sheets)
+            emojis.complete("Dentist", oct17, on = oct12) // ticked off once its window is open (a ticked-off row leaves the Upcoming list)
+            repeat(3) { r.time += 50_000_000; r.scene.render(r.time) }
             r.click(900f, 288f); r.type(" x")
             r.click(906f, 708f)
             assertEquals("/v1/event/update", r.editor.sent.single().first)
@@ -1136,7 +1522,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun savingWithoutChangingTheEmojiDoesNotCountAsUsingItAgain() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Pick up parcel", "📦") }
+        val emojis = allRowsStore().also { it.setEmoji("Pick up parcel", "📦") }
         val r = rig(emojis = emojis)
         try {
             r.editLink("1.4.6.1")
@@ -1152,12 +1538,6 @@ class CalendarEditsUiTest {
     @Test fun whatRepeatsHasTheRepeatSymbolAfterItsTitleAndNothingElseHasOne() {
         val r = rig()
         try {
-            // Today's table: Pick up parcel (an event, once) and Water plants (a task, "Weekly").
-            r.reveal("1.4.6.2.1") // present: Water plants repeats
-            r.devOn()
-            assertTrue("1.4.6.2.1" in r.dev.groups, "Water plants repeats: it has the symbol")
-            assertTrue("1.4.6.1.1" !in r.dev.groups, "Pick up parcel happens once: no symbol")
-            r.devOff()
             // The Upcoming list: Water plants (Weekly), Change bed sheets (Every 2 weeks), Dentist (once), Team call (once), Pay rent (Every 1 month),
             // Renew gym membership ("One-time": a task done once is not a repeat).
             r.reveal("1.4.7.6")
@@ -1173,10 +1553,6 @@ class CalendarEditsUiTest {
     @Test fun everyRowHasASmallPenForEditingAndNoEditWords() {
         val r = rig()
         try {
-            r.reveal("1.4.6.2.2")
-            r.devOn()
-            assertTrue("1.4.6.1.2" in r.dev.groups && "1.4.6.2.2" in r.dev.groups, "a pen on each row of the day's table")
-            r.devOff()
             r.reveal("1.4.7.6")
             r.devOn()
             assertTrue((1..6).all { "1.4.7.$it.2" in r.dev.groups }, "and on each row of the Upcoming list")
@@ -1193,7 +1569,7 @@ class CalendarEditsUiTest {
     // Yesterday (549, 598), "Mark done" (652, 598). Once it is done the part is one line shorter: "Undo" is at (905, 553).
 
     @Test fun aTaskCanBeMarkedDoneYesterdayFromItsEditWindowAndTheTickCanBeTakenBack() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             val yesterday = today.minusDays(1)
@@ -1211,7 +1587,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun anyEarlierDayCanBeTypedAndAFutureDayCannot() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.editLink("1.4.7.1")
@@ -1227,7 +1603,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun anEventOnTheListCanBeMarkedDoneOnAnEarlierDayToo() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.editLink("1.4.7.3") // Dentist, an event on 17 October with a repeat box: Save is at (906, 753), so the chips are at y 659
@@ -1240,7 +1616,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun markingDoneInTheEditWindowSavesNothingElseAndTheWindowStaysOpen() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.editLink("1.4.7.1")
@@ -1265,7 +1641,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun tappingTheRepeatSymbolOffersEveryKindOfDayAndChoosingOneMovesTheTaskToIt() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Change bed sheets", "🛏️") }
+        val emojis = allRowsStore().also { it.setEmoji("Change bed sheets", "🛏️") }
         val r = rig(emojis = emojis)
         try {
             val before18 = r.bitmap().middleOf(oct18)
@@ -1287,7 +1663,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun theUpcomingListIsOrderedByTheDayEachLandsOn() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.pickDayFromTheSymbol("1.4.7.2", DayPick.DAY_OFF) // Change bed sheets moves from the 16th to the 18th
@@ -1302,7 +1678,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun aRepeatThatTheDesktopCannotReadIsTakenAsAWeekAndCanBeGivenASmartDayToo() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.pickDayFromTheSymbol("1.4.7.1", DayPick.LAST_WORK_DAY) // Water plants, "Weekly", due 15 October
@@ -1315,10 +1691,10 @@ class CalendarEditsUiTest {
     }
 
     @Test fun onlyATaskOrEventWithARepeatOfAWeekOrMoreCanBeTappedForASmartDay() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
-            val far = today.plusDays(30)
+            val far = today.plusDays(26)
             r.store.upcoming.add(UpcomingItem("event-38", "Haircut", far, UpcomingKind.EVENT, "Every 14 days"))
             r.store.upcoming.add(UpcomingItem("task-9", "Stretch", far.plusDays(1), UpcomingKind.TASK, "Every 3 days"))
             r.store.upcoming.add(UpcomingItem("event-40", "Quick check", far.plusDays(2), UpcomingKind.EVENT, "Every 3 days"))
@@ -1340,7 +1716,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun theAddFormOffersWhichDayOnlyForARepeatOfAWeekOrMoreAndKeepsTheChoice() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f)) // Add task
@@ -1368,7 +1744,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun theEditFormShowsTheChoiceKeepsItWhenSavedAndLeavesAnUnreadableRepeatAlone() {
-        val emojis = CalendarEmojiStore(null).also { it.setDayPick("Change bed sheets", DayPick.FIRST_DAY_OFF) }
+        val emojis = allRowsStore().also { it.setDayPick("Change bed sheets", DayPick.FIRST_DAY_OFF) }
         val r = rig(emojis = emojis)
         try {
             r.select(oct18) // with a smart day the task is on the 18th (the first day off from the 16th), not the 16th
@@ -1382,7 +1758,7 @@ class CalendarEditsUiTest {
         } finally {
             r.scene.close()
         }
-        val r2 = rig(emojis = CalendarEmojiStore(null))
+        val r2 = rig(emojis = allRowsStore())
         try {
             r2.editLink("1.4.6.2") // Water plants: "Weekly", which the PC can't read, so the form can't change its repeat — nor offer a smart day
             r2.devOn()
@@ -1393,7 +1769,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun savingAnEditWithoutTouchingWhichDayStoresNothing() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.select(oct16)
@@ -1406,7 +1782,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun renamingATaskCarriesItsSmartDay() {
-        val emojis = CalendarEmojiStore(null).also { it.setDayPick("Change bed sheets", DayPick.DAY_OFF) }
+        val emojis = allRowsStore().also { it.setDayPick("Change bed sheets", DayPick.DAY_OFF) }
         val r = rig(emojis = emojis)
         try {
             r.select(oct18) // with a smart day the task is on the 18th, not the 16th
@@ -1435,7 +1811,7 @@ class CalendarEditsUiTest {
     private val EVENT_SAVE_WITH_DAY = 809f // the same once a day has been chosen: its two lines of words make it 40 px taller
 
     @Test fun aRepeatingEventMovesToItsSmartDayJustLikeATask() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Haircut", "✂️") }
+        val emojis = allRowsStore().also { it.setEmoji("Haircut", "✂️") }
         val r = rig(emojis = emojis)
         try {
             r.addRepeatingHaircut(oct24)
@@ -1459,7 +1835,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun theEventEditFormOffersWhichDayForARepeatOfAWeekOrMoreAndKeepsTheChoice() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.addRepeatingHaircut(oct24)
@@ -1505,7 +1881,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun anEventEditSavedWithoutTouchingWhichDayStoresNothingAndRenamingCarriesTheChoice() {
-        val none = CalendarEmojiStore(null)
+        val none = allRowsStore()
         val r = rig(emojis = none)
         try {
             r.addRepeatingHaircut(oct24)
@@ -1516,7 +1892,7 @@ class CalendarEditsUiTest {
         } finally {
             r.scene.close()
         }
-        val emojis = CalendarEmojiStore(null).also { it.setDayPick("Haircut", DayPick.DAY_OFF) }
+        val emojis = allRowsStore().also { it.setDayPick("Haircut", DayPick.DAY_OFF) }
         val r2 = rig(emojis = emojis)
         try {
             r2.addRepeatingHaircut(oct24)
@@ -1543,7 +1919,7 @@ class CalendarEditsUiTest {
     private fun Rig.repeatIt() = click(litButtons().last())
 
     /** The Haircut ticked off on Monday 12 October with nothing of that name on the phone's list: what the real calendar has for Wednesday 4 November. */
-    private fun haircutDoneOn12th() = CalendarEmojiStore(null).also { it.setEmoji("Haircut", "✂️"); it.complete("Haircut", null, on = oct12) }
+    private fun haircutDoneOn12th() = allRowsStore().also { it.setEmoji("Haircut", "✂️"); it.complete("Haircut", null, on = oct12) }
 
     private fun Rig.sentEvent() = Json.decodeFromString<LinkEventCreate>(editor.sent.single().second).copy(requestId = null)
 
@@ -1704,36 +2080,22 @@ class CalendarEditsUiTest {
         }
     }
 
-    @Test fun aTickOfSomethingTheListAlreadyHasGetsNoMakeItRepeatPenAndAnEverydayRowIsUnchanged() {
-        val emojis = CalendarEmojiStore(null).also { it.complete("Dentist", oct17, on = oct16) }
-        val r = rig(emojis = emojis)
-        try {
-            r.select(oct16) // Change bed sheets (a task due then), and the Dentist tick: the phone's own list has a Dentist, so it repeats on its own
-            r.devOn()
-            assertTrue("1.4.6.1.2" in r.dev.groups, "the task has its pen")
-            assertTrue("1.4.6.2.2" !in r.dev.groups, "the tick has none: there is nothing to make repeat")
-            r.devOff()
-        } finally {
-            r.scene.close()
-        }
-    }
-
 
     // ---- the Tasks card ----
 
     @Test fun theTasksHeaderOpensAndClosesTheCombinedViewAndSelectingADayStillUpdatesIt() {
-        val r = rig()
+        val r = rig(height = 1700)
         try {
             r.devOn()
             val card = r.dev.groups.getValue("1.4").bounds // taller than the window now, so read where it is rather than scrolling to all of it
             r.devOff()
-            assertEquals(2, r.tableRows(), "open to start with: today's two things")
             r.devOn()
-            assertTrue("1.4.7" in r.dev.groups, "with the Upcoming list in the same card")
+            assertTrue("1.4.3" in r.dev.groups && "1.4.7" in r.dev.groups, "open to start with: the day's habits in the Journal card and the Upcoming list in its own card")
             r.devOff()
-            r.click(Offset(card.left + 60f, card.top + 28f)) // the "Tasks" header
+            r.click(Offset(card.left + 60f, card.top + 28f)) // the "Journal" header
             r.devOn()
-            assertTrue("1.4.6" !in r.dev.groups && "1.4.7" !in r.dev.groups, "closed: neither the day nor the Upcoming list shows")
+            assertTrue("1.4.3" !in r.dev.groups, "closed: the day's habits are folded away")
+            assertTrue("1.4.7" in r.dev.groups, "but the Upcoming list is its own card now and stays")
             assertTrue("1.4" in r.dev.groups, "but the card is still there")
             r.devOff()
             r.click(Offset(card.left + 60f, card.top + 28f))
@@ -1745,7 +2107,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun theUpcomingListInsideTheTasksCardIsTheSameChronologicalListWithTheSameTicks() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.reveal("1.4.7") // the whole Upcoming list on screen (the Habits card above pushes it down)
@@ -1753,7 +2115,7 @@ class CalendarEditsUiTest {
             val rows = generateSequence(1) { it + 1 }.takeWhile { "1.4.7.$it" in r.dev.groups }.count()
             r.devOff()
             assertEquals(r.store.upcoming.size, rows, "every upcoming item has its row")
-            r.click(r.reveal("1.4.7.1").let { Offset(it.left + 10f, it.center.y) }) // tick the first: Water plants, due today
+            r.click(r.reveal("1.4.7.1.3").center) // tick the first: Water plants, due today
             assertEquals(today, emojis.doneOn("Water plants", today), "ticking works as it did")
         } finally {
             r.scene.close()
@@ -1764,8 +2126,10 @@ class CalendarEditsUiTest {
 
     @Test fun todaysCellHasARedNeonFrameWithAGlowAndNoOtherDayDoes() {
         // Today (Thursday 15 October) is the grid's fourth column in its third row; the 6 px gap to the cell before it (14 October) is just to the
-        // left of its edge. The gap between 12 and 13 October has nothing special.
+        // left of its edge. The gap between 12 and 13 October has nothing special. (The frame is red on a day with no habit in it; with a habit's colours inside it, it is white — see NeonLinesUiTest.)
         val r = rig()
+        r.store.applySnapshot(sampleSnapshot(today).copy(deviceName = "Test Phone", habits = emptyList(), habitLogs = emptyList()))
+        repeat(4) { r.time += 50_000_000; r.scene.render(r.time) }
         val today = cellRect(this.today)
         val y = today.center.y
         val plainGapX = cellRect(LocalDate.of(2026, 10, 12)).right + 3f
@@ -1852,12 +2216,10 @@ class CalendarEditsUiTest {
             r.click(oct27Cell) // a few frames, so the first sync has happened
             r.select(today)
             val calm = com.example.a2desktop.logic.Supplement.L_THEANINE_LEMON_BALM
-            val empty = r.pixelAt(r.reveal("1.8.1.10").fill())
-            assertTrue(empty.green() - empty.red() < 30, "not ticked to start with")
+            assertEquals(0, r.neonPixels(r.reveal("1.8.1.10")), "not ticked to start with: a plain tick, nothing lit")
             r.click(r.reveal("1.8.1.10").center)
             assertEquals(true, vitamins.markOn(today, calm), "ticked, though the phone's answer left it out")
-            val ticked = r.pixelAt(r.reveal("1.8.1.10").fill())
-            assertTrue(ticked.green() - ticked.red() > 60, "and drawn solid green")
+            assertTrue(r.neonPixels(r.reveal("1.8.1.10")) > 20, "and drawn neon green")
             assertNull(phoneCare.vitamins.marks[today]?.get(calm), "the old phone really doesn't hold it")
             // The phone's record arriving again (a sync) doesn't take it away.
             r.link.syncNow()
@@ -1866,8 +2228,7 @@ class CalendarEditsUiTest {
             // Tapping it again takes it off.
             r.click(r.reveal("1.8.1.10").center)
             assertNull(vitamins.markOn(today, calm), "taken off")
-            val cleared = r.pixelAt(r.reveal("1.8.1.10").fill())
-            assertTrue(cleared.green() - cleared.red() < 30, "and an empty ring again")
+            assertEquals(0, r.neonPixels(r.reveal("1.8.1.10")), "and a plain tick again")
             assertTrue(vitamins.held.isEmpty(), "nothing is left held")
             // The other supplements are the phone's as before: a tick on creatine is held by the phone, not here.
             r.click(r.reveal("1.8.1.4").center)
@@ -1922,8 +2283,7 @@ class CalendarEditsUiTest {
             r.click(r.reveal("1.8.1.3").center) // Vitamin K2
             assertEquals(true, vitamins.markOn(today, com.example.a2desktop.logic.Supplement.VITAMIN_K2), "and so is the supplement tick")
             assertEquals(2, r.link.pendingCount, "both wait for the phone")
-            val skinTick = r.pixelAt(r.reveal("1.5.5").fill())
-            assertTrue(skinTick.green() - skinTick.red() > 60, "the tick is drawn solid green")
+            assertTrue(r.neonPixels(r.reveal("1.5.5")) > 20, "the tick is drawn neon green")
             // The phone is back.
             r.editor.careReply = null
             r.link.syncNow()
@@ -1957,6 +2317,67 @@ class CalendarEditsUiTest {
         }
     }
 
+    // ---- the supplements added with + are the phone's too (2026-12-01) ----
+
+    private fun careRequests(r: Rig) = r.editor.sent.filter { it.first == "/v1/care" }.map { Json.decodeFromString<LinkCareRequest>(it.second) }
+
+    private fun Rig.frames(n: Int = 4) = repeat(n) { time += 50_000_000; scene.render(time) }
+
+    @Test fun supplementsAddedHereAreHandedOverToAPhoneThatKeepsThemAndFromThenOnThePcFollowsThePhone() {
+        val mine = CustomSupplementStore(null)
+        val c = mine.add("Vitamin C", listOf(CustomContent(Ingredient.VITAMIN_C, "Vitamin C", 500.0)), listOf(Slot.MORNING), oct12)
+        mine.setTaken(oct12, CustomDose(c, 0), true)
+        val sync = CareSync(null).also { it.markMerged("Test Phone") } // already joined, so what is sent is the supplements' hand-over
+        val r = rig(phoneCare = CareState(vitamins = VitaminState().ensureStarted(oct12)), careSync = sync, supplements = mine, phoneFeatures = listOf(LINK_FEATURE_ADDED_SUPPLEMENTS))
+        try {
+            val phone = r.phone!!
+            r.click(oct27Cell) // a few frames, so the first sync has happened
+            r.select(today)
+            // The first contact: what this PC had goes across, in one request.
+            assertEquals(listOf("vit.addedSet", "vit.addedTake"), careRequests(r).flatMap { it.commands }.map { it.op }.filter { it.startsWith("vit.added") })
+            assertEquals(1, careRequests(r).count { request -> request.commands.any { it.op == "vit.addedSet" } }, "in one request")
+            assertEquals(listOf("c1"), phone.care!!.vitamins.added.map { it.id })
+            assertEquals(setOf("c1#0"), phone.care!!.vitamins.addedTaken[oct12])
+            // Something added on the phone shows on this PC ...
+            phone.care = phone.care!!.let { it.copy(vitamins = it.vitamins.setAdded(AddedSupplement("p1", "Cod liver oil", listOf("MORNING"), oct12))) }
+            r.link.syncNow()
+            r.frames()
+            assertEquals(listOf("c1", "p1"), mine.items.map { it.id })
+            // ... and ticking it here goes to the phone as one command, by its id.
+            r.click(r.reveal("1.8.1.201").center)
+            assertEquals(LinkCareCommand("vit.addedTake", today.toEpochDay(), name = "p1#0", flag = true), careRequests(r).last().commands.single())
+            assertEquals(setOf("p1#0"), phone.care!!.vitamins.addedTaken[today])
+            assertTrue(mine.isTaken(today, CustomDose(mine.items.last(), 0)), "and it is ticked here once the phone has answered")
+            assertEquals(1, careRequests(r).count { request -> request.commands.any { it.op == "vit.addedSet" } }, "the hand-over was made once, not again with every sync")
+            // What is removed on the phone goes from here too.
+            phone.care = phone.care!!.let { it.copy(vitamins = it.vitamins.removeAdded("c1")) }
+            r.link.syncNow()
+            r.frames()
+            assertEquals(listOf("p1"), mine.items.map { it.id })
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun aPhoneThatDoesNotKeepThemLeavesTheListOnThisPcAsItWas() {
+        val mine = CustomSupplementStore(null)
+        val c = mine.add("Vitamin C", listOf(CustomContent(Ingredient.VITAMIN_C, "Vitamin C", 500.0)), listOf(Slot.MORNING), oct12)
+        val sync = CareSync(null).also { it.markMerged("Test Phone") }
+        val r = rig(phoneCare = CareState(vitamins = VitaminState().ensureStarted(oct12)), careSync = sync, supplements = mine) // an older phone app: no such feature announced
+        try {
+            r.click(oct27Cell)
+            r.select(today)
+            mine.setTaken(today, CustomDose(c, 0), true)
+            r.frames()
+            assertTrue(careRequests(r).flatMap { it.commands }.none { it.op.startsWith("vit.added") }, "nothing about them is sent")
+            assertEquals(listOf("c1"), mine.items.map { it.id })
+            assertTrue(mine.isTaken(today, CustomDose(c, 0)))
+            assertTrue(r.phone!!.care!!.vitamins.added.isEmpty())
+        } finally {
+            r.scene.close()
+        }
+    }
+
     // ---- where things are ----
 
     @Test fun theMonthGridFillsTheLeftColumnNowThatNothingSitsUnderIt() {
@@ -1975,10 +2396,8 @@ class CalendarEditsUiTest {
         val vitamins = VitaminStore(null)
         val r = rig(vitamins = vitamins)
         try {
-            r.reveal("1.8.1")
-            r.scrollPage(6f) // a little further, so "More" under the list is well inside the page
-            val list = r.reveal("1.8.1")
-            r.click(Offset(list.left + 28f, list.bottom + 22f)) // "More"
+            // The choices are in the cards' settings window now (the gear on the Supplements card, PC1.8.6) — they were under the card's "More".
+            r.click(r.reveal("1.8.6").center)
             assertEquals(3, vitamins.settings.organs, "starts at half the label serving")
             fun plus(id: String) = r.click(r.reveal(id).let { Offset(it.right - 13f, it.center.y) })
             fun minus(id: String) = r.click(r.reveal(id).let { Offset(it.right - 63f, it.center.y) })
@@ -2011,12 +2430,10 @@ class CalendarEditsUiTest {
         val r = rig(vitamins = vitamins)
         try {
             assertTrue(vitamins.marks.isEmpty())
-            val before = r.pixelAt(r.reveal(creatineTick).fill())
-            assertTrue(before.green() - before.red() < 30, "not ticked: an empty ring (ticking began today, so today isn't counted as taken)")
+            assertEquals(0, r.neonPixels(r.reveal(creatineTick)), "not ticked: a plain tick (ticking began today, so today is not counted as taken)")
             r.click(r.reveal(creatineTick).center)
             assertEquals(mapOf(today to mapOf(Supplement.CREATINE to true)), vitamins.marks, "ticked: recorded for today and only creatine")
-            val ticked = r.pixelAt(r.reveal(creatineTick).fill())
-            assertTrue(ticked.green() - ticked.red() > 60, "ticked: solid green")
+            assertTrue(r.neonPixels(r.reveal(creatineTick)) > 20, "ticked: the tick is neon green")
             r.click(r.reveal(creatineTick).center)
             assertTrue(vitamins.marks.isEmpty(), "taken back: nothing is left on the day")
             assertTrue(r.editor.sent.isEmpty(), "supplements never go to the phone")
@@ -2034,6 +2451,8 @@ class CalendarEditsUiTest {
             r.devOn()
             assertTrue(r.dev.groups.keys.none { it.startsWith("1.8.1.") }, "no tick on a day to come: ${r.dev.groups.keys.filter { it.startsWith("1.8.1") }}")
             assertTrue("1.8.1" in r.dev.groups, "though its supplements are listed")
+            assertTrue(r.dev.groups.keys.none { it.startsWith("1.8.8.") }, "and no Take button either: ${r.dev.groups.keys.filter { it.startsWith("1.8.8") }}")
+            assertTrue(r.dev.groups.keys.any { it.startsWith("1.8.7.") }, "while each still has its !")
             assertTrue(vitamins.marks.isEmpty())
         } finally {
             r.scene.close()
@@ -2061,12 +2480,10 @@ class CalendarEditsUiTest {
         val r = rig(vitamins = vitamins)
         try {
             r.click(oct12Cell)
-            val missed = r.pixelAt(r.reveal(creatineTick).fill())
-            assertTrue(missed.green() - missed.red() < 30, "never ticked once ticking had begun: not taken, an empty ring")
+            assertEquals(0, r.neonPixels(r.reveal(creatineTick)), "never ticked once ticking had begun: not taken, a plain tick")
             r.click(r.reveal(creatineTick).center)
             assertEquals(true, vitamins.markOn(oct12, Supplement.CREATINE))
-            val late = r.pixelAt(r.reveal(creatineTick).fill())
-            assertTrue(late.green() - late.red() > 60, "ticked late: solid green")
+            assertTrue(r.neonPixels(r.reveal(creatineTick)) > 20, "ticked late: neon green")
             assertEquals(null, vitamins.markOn(today, Supplement.CREATINE), "today is untouched")
         } finally {
             r.scene.close()
@@ -2097,7 +2514,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun anEmojiPickedWithThePlusIsKeptForThatTitleAndTheTitleSentToThePhoneIsUnchanged() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f)) // Add task
@@ -2116,7 +2533,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun thePickerCanBeBrowsedAsWellAsSearched() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Dentist", "🦷") } // one frequent emoji, so the groups start at a known place
+        val emojis = allRowsStore().also { it.setEmoji("Dentist", "🦷") } // one frequent emoji, so the groups start at a known place
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f))
@@ -2131,7 +2548,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun anEmojiCanStillBeTypedStraightIntoTheEmojiBox() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f))
@@ -2146,7 +2563,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun anEmojiCanStillBeTypedOrPastedIntoThePickerToo() {
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f))
@@ -2162,7 +2579,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun theMostUsedEmojiAreOneTapAwayInTheFormAndTappingTheChosenOneTakesItBack() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Haircut", "✂️") }
+        val emojis = allRowsStore().also { it.setEmoji("Haircut", "✂️") }
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f))
@@ -2177,7 +2594,7 @@ class CalendarEditsUiTest {
     }
 
     @Test fun aFrequentEmojiFillsInTheTitleItWasUsedFor() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Haircut", "✂️") }
+        val emojis = allRowsStore().also { it.setEmoji("Haircut", "✂️") }
         val r = rig(emojis = emojis)
         try {
             r.click(r.reveal("1.4.5").at(57f, 18f)) // Add task
@@ -2194,7 +2611,7 @@ class CalendarEditsUiTest {
 
     @Test fun anEventAddedOnAnEarlierDayIsMarkedDoneOnThatDay() {
         val oct12 = LocalDate.of(2026, 10, 12)
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             r.click(oct12Cell)
@@ -2209,19 +2626,24 @@ class CalendarEditsUiTest {
         }
     }
 
-    @Test fun tickingAnUpcomingItemMarksItDoneOnTheSelectedDayAndTickingAgainTakesItBack() {
-        val emojis = CalendarEmojiStore(null)
+    @Test fun tickingAnUpcomingItemMarksItDoneOnTheSelectedDayTakesItOffTheListAndUndoTakesItBack() {
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
-            fun tick() = r.click(r.reveal("1.4.7.1").let { Offset(it.left + 10f, it.center.y) }) // the first item: "Water plants", due today
+            fun tick() = r.click(r.reveal("1.4.7.1.3").center) // the neon tick of the first item: "Water plants", due today
+            fun undo() = r.click(r.reveal("1.4.15").center)
             tick()
             assertEquals(today, emojis.doneOn("Water plants", today), "done on the selected day, which starts as today")
-            tick()
-            assertNull(emojis.doneOn("Water plants", today), "ticked again: taken back")
+            assertEquals(today.toEpochDay(), emojis.choreLog().last().dueEpochDay, "the tick history remembers it was due today (the Vitality card judges on time or late by it)")
+            r.devOn()
+            assertTrue("1.4.15" in r.dev.groups, "a line says what was ticked, with Undo")
+            r.devOff()
+            undo()
+            assertNull(emojis.doneOn("Water plants", today), "Undo takes it back, and it is on the list again")
             r.click(oct12Cell) // an earlier day
             tick()
             assertEquals(LocalDate.of(2026, 10, 12), emojis.doneOn("Water plants", today), "done on the 12th, the selected day")
-            tick()
+            undo()
             r.click(oct27Cell) // a day still to come
             tick()
             assertEquals(today, emojis.doneOn("Water plants", today), "a day to come can't be the day it was done: today")
@@ -2231,18 +2653,41 @@ class CalendarEditsUiTest {
         }
     }
 
+    @Test fun aTickedUpcomingRowLeavesTheListAndARecurringOneComesBackOnlyNearItsNextDate() {
+        val emojis = allRowsStore().also { it.setLead("Change bed sheets", 2) } // the usual lead for the bed sheets
+        val r = rig(emojis = emojis)
+        try {
+            fun rows(): Set<String> {
+                r.devOn()
+                val ids = r.dev.groups.keys.filter { Regex("""1\.4\.7\.\d+""").matches(it) }.toSet()
+                r.devOff()
+                return ids
+            }
+            r.reveal("1.4.7")
+            val before = rows().size
+            assertEquals(6, before, "the sample list: Water plants, Change bed sheets, Dentist, Team call, Pay rent, Renew gym membership")
+            r.click(r.reveal("1.4.7.3.3").center) // tick Dentist, a one-off
+            assertEquals(before - 1, rows().size, "it leaves the list")
+            r.click(r.reveal("1.4.7.2.3").center) // tick Change bed sheets: done today, due again in two weeks
+            assertEquals(before - 2, rows().size, "so does a recurring one — it has gone on to its next date, a fortnight off")
+            r.click(r.reveal("1.4.15").center) // Undo takes back the last one
+            assertEquals(before - 1, rows().size, "and Undo brings it back")
+        } finally {
+            r.scene.close()
+        }
+    }
 
     @Test fun tickingARepeatingItemMovesItsShadowToCountFromTheDayItWasDone() {
         val oct29 = LocalDate.of(2026, 10, 29)
         val oct30 = LocalDate.of(2026, 10, 30)
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Change bed sheets", "🛏️") }
+        val emojis = allRowsStore().also { it.setEmoji("Change bed sheets", "🛏️") }
         val r = rig(emojis = emojis)
         try {
             // "Change bed sheets" is due tomorrow (16 October) and repeats every 2 weeks: its shadows are on the 30th, then 13 November.
             val before29 = r.bitmap().middleOf(oct29)
             val before30 = r.bitmap().middleOf(oct30)
             assertTrue(emojis.emojisOn(oct30, r.store.events, r.store.upcoming, today).isNotEmpty(), "a shadow on the 30th to start with")
-            r.click(r.reveal("1.4.7.2").let { Offset(it.left + 10f, it.center.y) }) // tick it: done today, the 15th
+            r.click(r.reveal("1.4.7.2.3").center) // tick it: done today, the 15th
             assertEquals(today, emojis.doneOn("Change bed sheets", oct16))
             val after = r.bitmap()
             // Two weeks after the 15th is the 29th: the shadow arrives there and leaves the 30th.
@@ -2250,7 +2695,7 @@ class CalendarEditsUiTest {
             assertTrue(emojis.emojisOn(oct30, r.store.events, r.store.upcoming, today).isEmpty(), "none on the 30th any more")
             assertTrue(after.middleOf(oct29) - before29 > 2000, "drawn on the 29th in the month grid (+${after.middleOf(oct29) - before29})")
             assertTrue(before30 - after.middleOf(oct30) > 2000, "and gone from the 30th (-${before30 - after.middleOf(oct30)})")
-            r.click(r.reveal("1.4.7.2").let { Offset(it.left + 10f, it.center.y) }) // tick it again: taken back
+            r.click(r.reveal("1.4.15").center) // Undo: taken back
             assertTrue(emojis.emojisOn(oct30, r.store.events, r.store.upcoming, today).isNotEmpty(), "the old count comes back")
             assertTrue(r.editor.sent.isEmpty(), "the phone isn't told")
         } finally {
@@ -2259,16 +2704,16 @@ class CalendarEditsUiTest {
     }
 
     @Test fun tappingAnUpcomingItemsEmojiChoosesItsEmojiFromThePicker() {
-        val emojis = CalendarEmojiStore(null).also { it.setEmoji("Haircut", "✂️") } // so ✂️ is frequent
+        val emojis = allRowsStore().also { it.setEmoji("Haircut", "✂️") } // so ✂️ is frequent
         val r = rig(emojis = emojis)
         try {
             val row = r.reveal("1.4.7.1")
-            r.click(Offset(row.left + 40f, row.center.y)) // the emoji slot of "Water plants"
+            r.click(Offset(row.left + 14f, row.center.y)) // the emoji slot of "Water plants"
             r.click(PICKER_SEARCH); r.type("bed")
             r.click(PICKER_FIRST) // 🛏️, the first emoji found
             assertEquals("🛏️", emojis.emojiFor("Water plants"))
             val again = r.reveal("1.4.7.1")
-            r.click(Offset(again.left + 40f, again.center.y))
+            r.click(Offset(again.left + 14f, again.center.y))
             r.click(PICKER_NO_EMOJI) // now it has one, "No emoji" takes it back
             assertNull(emojis.emojiFor("Water plants"), "No emoji clears it")
         } finally {
@@ -2280,14 +2725,20 @@ class CalendarEditsUiTest {
     private val gridLeft = 24f + LEFT_COLUMN_DP + 24f
     private val cellWidth = ((1360 - 24 - LEFT_COLUMN_DP - 24 - 24 - 410 - 24) - 6 * 6) / 7f
 
-    /** The height of a month-grid cell at 1360 x 860: from 180 (under the 64 px top bar and the month's heading) down to 836, six rows, 6 apart. */
-    private val cellHeight = (836f - 180f - 5 * 6f) / 6f
+    /** Where the month grid starts, from the top: 180 under the old 64 dp top bar and the month's heading — the bar is 46 dp since 2026-11-26, so 162. */
+    private val gridTop = 180f + (com.example.a2desktop.ui.NAV_BAR_DP - 64f)
+
+    /** The height of the window the rig was made with (the grid runs from [gridTop] down to 24 above its bottom edge). */
+    private var gridWindowHeight = 860f
+
+    /** The height of a month-grid cell: from [gridTop] (under the top bar and the month's heading) down to 24 above the window's bottom (836 at 860), six rows, 6 apart. */
+    private val cellHeight get() = (gridWindowHeight - 24f - gridTop - 5 * 6f) / 6f
 
     /** Where [date] is in October 2026's month grid (it starts on Monday 28 September; cells are about 65 wide and 104 tall, 6 apart). */
     private fun cellRect(date: LocalDate): Rect {
         val days = java.time.temporal.ChronoUnit.DAYS.between(LocalDate.of(2026, 9, 28), date).toInt()
         val left = gridLeft + (days % 7) * (cellWidth + 6f)
-        val top = 180f + (days / 7) * (cellHeight + 6f)
+        val top = gridTop + (days / 7) * (cellHeight + 6f)
         return Rect(left, top, left + cellWidth, top + cellHeight)
     }
 
@@ -2306,7 +2757,7 @@ class CalendarEditsUiTest {
     @Test fun anEmojiShowsInTheMiddleOfItsDaysCellShadedUntilDoneAndThenInFullColourOnTheDayItWasDone() {
         val oct17 = LocalDate.of(2026, 10, 17) // the sample "Dentist" event
         val oct13 = LocalDate.of(2026, 10, 13)
-        val emojis = CalendarEmojiStore(null)
+        val emojis = allRowsStore()
         val r = rig(emojis = emojis)
         try {
             val none17 = r.bitmap().middleOf(oct17)
@@ -2336,9 +2787,87 @@ class CalendarEditsUiTest {
             assertTrue(skin.height < 260f, "the skin-care card is a short list (${skin.height} dp)")
             assertTrue(vitamins.height < 360f, "the supplements card is short (${vitamins.height} dp)")
             assertTrue(skin.right < 400f && vitamins.right < 400f, "both are in the left-hand column (${skin.right}, ${vitamins.right})")
-            assertTrue(skin.bottom < vitamins.top, "the Skin care card first, the Supplements card under it")
-            assertTrue(skin.top < 100f, "the Skin care card is at the very top of the column, just under the top bar (${skin.top})")
+            assertTrue(vitamins.bottom < skin.top, "the Supplements card first, the Skin care card under it (swapped round on 2026-11-21)")
+            val journal = r.dev.groups.getValue("1.4").bounds
+            assertTrue(journal.top < 100f && journal.bottom <= vitamins.top, "the Journal card is at the very top of the column, just under the top bar, with the Supplements card under it (${journal.top}, ${vitamins.top})")
             assertTrue(listOf("1.5.1", "1.5.2", "1.5.3", "1.5.4", "1.8.2", "1.8.3", "1.8.4", "1.8.5").none { it in r.dev.groups }, "the long versions are gone from view")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    // ---- the Upcoming list: recurring things stay out until near; the neon tick at the right; the lead window (2026-11-25) ----
+
+    /** The Upcoming list's rows on screen, as the numbers 1.4.7.n of the rows themselves (not their parts). */
+    private fun Rig.upcomingRows(): List<String> {
+        reveal("1.4.7")
+        devOn()
+        val ids = dev.groups.keys.filter { Regex("""1\.4\.7\.\d+""").matches(it) }.sortedBy { it.substringAfterLast('.').toInt() }
+        devOff()
+        return ids
+    }
+
+    @Test fun aRecurringThingStaysOutOfTheUpcomingListUntilItsLeadWhileOneOffsAreAlwaysThere() {
+        val r = rig(emojis = CalendarEmojiStore(null))
+        try {
+            // Today, the 15th: Water plants (due today), Change bed sheets (tomorrow, lead 2), Dentist and Team call (one-offs), Renew gym membership (a one-off 12 days off, still listed).
+            // Pay rent repeats monthly and is due on the 21st: six days off with a lead of three, so it is out of the list.
+            assertEquals(5, r.upcomingRows().size, "five rows; the rent is resting")
+            r.select(oct18)
+            assertEquals(6, r.upcomingRows().size, "from the 18th the rent (the 21st) is three days off, so it appears")
+            r.select(LocalDate.of(2026, 10, 10))
+            assertEquals(3, r.upcomingRows().size, "looking back from the 10th every recurring one is more than its lead away: only the three one-offs (Dentist, Team call, Renew gym membership) are listed")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun theTickIsTheNeonOneAtTheRightEndOfTheRowAndNoRoundBoxIsAtTheLeft() {
+        val r = rig(emojis = allRowsStore())
+        try {
+            val row = r.reveal("1.4.7.1")
+            val tick = r.reveal("1.4.7.1.3")
+            assertTrue(row.right - tick.right < 8f, "the tick is the last thing on the row (${row.right - tick.right} dp from its right edge)")
+            assertTrue(tick.left > row.center.x, "on the right half")
+            assertEquals(24f, tick.width, 0.5f, "the same 24 dp square as the Supplements and Skin care ticks")
+            val emoji = r.bitmap().let { bmp ->
+                // Nothing round and bright at the left end of the row any more: its first thing is the emoji slot.
+                var bright = 0
+                for (y in row.top.toInt() until row.bottom.toInt()) for (x in row.left.toInt() until (row.left + 8f).toInt()) {
+                    val c = bmp.getColor(x, y)
+                    if (maxOf((c shr 16) and 0xFF, (c shr 8) and 0xFF, c and 0xFF) > 150) bright++
+                }
+                bright
+            }
+            assertEquals(0, emoji, "no round tick box at the left")
+        } finally {
+            r.scene.close()
+        }
+    }
+
+    @Test fun theHourglassWindowSetsHowManyDaysAheadEachRecurringThingShowsAndPutsThemBack() {
+        val emojis = CalendarEmojiStore(null)
+        val r = rig(emojis = emojis)
+        try {
+            assertEquals(5, r.upcomingRows().size, "the rent is out of the list to start with")
+            r.click(r.reveal("1.4.13").center)
+            r.devOn()
+            assertTrue("1.4.14" in r.dev.groups, "the window opened")
+            r.devOff()
+            // Recurring, soonest first: Water plants (1), Change bed sheets (2), Pay rent (3). Rent starts at the usual 3 days.
+            assertEquals(3, emojis.leadFor("Pay rent"))
+            assertEquals(2, emojis.leadFor("Change bed sheets"))
+            repeat(3) { r.click(r.reveal("1.4.14.3.2").center) } // + three times: six days, the day it is due is six days off
+            assertEquals(6, emojis.leadFor("Pay rent"))
+            r.click(r.reveal("1.4.14.2.1").center) // − on the bed sheets
+            assertEquals(1, emojis.leadFor("Change bed sheets"))
+            r.click(r.reveal("1.4.14.100").center) // Close
+            assertEquals(6, r.upcomingRows().size, "the bed sheets (due tomorrow) are still inside their one day, and the rent now shows too: all six rows")
+            r.click(r.reveal("1.4.13").center)
+            r.click(r.reveal("1.4.14.99").center) // Use the usual
+            assertEquals(3, emojis.leadFor("Pay rent"))
+            assertEquals(2, emojis.leadFor("Change bed sheets"))
+            assertTrue(emojis.leads.isEmpty(), "nothing is kept once they are all the usual")
         } finally {
             r.scene.close()
         }

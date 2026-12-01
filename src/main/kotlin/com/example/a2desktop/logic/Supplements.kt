@@ -91,19 +91,36 @@ enum class Slot(val label: String) {
     TRAINING("Around training"),
 }
 
-/** The user's supplements, in the order they are taken through the day. */
+/** The user's supplements, in the order they are taken through the day. [CLOVE] and [GARLIC] are on the card only from the day they were begun ([VitaminSettings.began]). */
 enum class Supplement(val label: String, val short: String, val slot: Slot) {
     VITAMIN_D3("Vitabiotics Ultra Vitamin D3 400 IU", "Vitamin D3", Slot.MORNING),
     VITAMIN_D3_4000("Vitamin D 4,000 IU softgel (Maximum Strength D3)", "Vitamin D3 4,000 IU", Slot.MORNING),
     VITAMIN_K2("Nutravita Vitamin K2 MK-7 200 µg", "Vitamin K2", Slot.MORNING),
-    CREATINE("Creatine 5 g", "Creatine", Slot.MORNING),
+    CREATINE("Morning shot (creatine 5 g)", "Morning shot", Slot.MORNING),
     BEEF_ORGANS("Hirsch Organic Beef Organs", "Beef organs", Slot.MORNING),
     ZINC("Zipvit Zinc 25 mg (bisglycinate)", "Zinc", Slot.MIDDAY),
     MAGNESIUM_B6("Solgar Magnesium with Vitamin B6", "Magnesium + B6", Slot.EVENING),
     OMEGA_3("Zipvit Omega 3 Fish Oil 2000 mg", "Omega-3", Slot.EVENING),
     L_THEANINE_LEMON_BALM("Lamberts L-Theanine with Lemon Balm Vegan", "L-Theanine + Lemon Balm", Slot.EVENING),
+    CLOVE("Clove — a whole clove chewed in the evening", "Clove", Slot.EVENING),
+    GARLIC("Garlic — raw garlic, chopped and left to stand, taken in the evening", "Garlic", Slot.EVENING),
     AMINO_ACIDS("Essential Amino Acids 2800 mg with BioPerine", "Amino acids", Slot.TRAINING),
 }
+
+/**
+ * What the morning shot is made of (2026-11-29: "a mixture of creatine, apple cider vinegar, turmeric and cayenne powder, as one group"): it is ONE row with ONE tick, named "Morning shot" ([Supplement.CREATINE]), and this line
+ * under its name says what is mixed into it — the phone and the desktop show the same words. Only the creatine counts in the safety check.
+ */
+const val MORNING_SHOT_MIX = "Mix: creatine, apple cider vinegar, turmeric, cayenne powder"
+
+/** The line shown under a supplement's name saying what it is a mixture of: only the morning shot has one; the others have none (""). */
+val Supplement.mix: String get() = if (this == Supplement.CREATINE) MORNING_SHOT_MIX else ""
+
+/**
+ * The supplements that are not on the card until they have been begun (2026-11-29: the clove and the garlic, which were added by hand on the desktop only, became real supplements both apps keep). Each
+ * goes on the card from the day in [VitaminSettings.began] and not before, so the days before it have nothing on them and a day still to come is only planned.
+ */
+val BEGUN_SUPPLEMENTS: Set<Supplement> = setOf(Supplement.CLOVE, Supplement.GARLIC)
 
 /** What one Solgar tablet gives (retailer listings; the user's pack may differ). */
 const val MAGNESIUM_PER_TABLET_MG = 400.0 / 3.0
@@ -142,6 +159,8 @@ data class VitaminSettings(
     val softgelDays: Int = 3,
     /** Hirsch beef organ capsules a day (1–6): half the label's serving to start with. */
     val organCapsules: Int = 3,
+    /** The day each of the [BEGUN_SUPPLEMENTS] was begun: it is on the card from that day on. One that isn't here hasn't been begun, so it isn't on the card at all. */
+    val began: Map<Supplement, LocalDate> = emptyMap(),
 ) {
     val tablets: Int get() = magnesiumTablets.coerceIn(1, 3)
 
@@ -399,7 +418,17 @@ fun dosesOn(date: LocalDate, settings: VitaminSettings, trained: Boolean?, zinc:
         false -> DoseLine(Supplement.AMINO_ACIDS, false, "", emptyMap(), "Training days only.")
         null -> DoseLine(Supplement.AMINO_ACIDS, false, "", emptyMap(), "On the days you train.")
     }
-    return listOf(vitaminD, strongD, k2, creatine, organs, zincLine, magnesium, omega3, calm, amino)
+    // Chewed clove and raw garlic: every evening from the day they were begun; nothing counts in the safety check (no limit is known for either), and no amount is set for the garlic.
+    val clove = begunLine(Supplement.CLOVE, date, settings, "1 whole clove", "Chewed slowly in the evening. Up to three cloves a day in all, shared with the clove water in the morning.")
+    val garlic = begunLine(Supplement.GARLIC, date, settings, "As you normally do", "Raw garlic, chopped and left to stand for about ten minutes, in the evening. Take what you normally do.")
+    return listOf(vitaminD, strongD, k2, creatine, organs, zincLine, magnesium, omega3, calm, clove, garlic, amino)
+}
+
+/** The line for one of the [BEGUN_SUPPLEMENTS]: taken from the day it was begun, and not on the card (nothing planned) before that or if it never was. */
+private fun begunLine(supplement: Supplement, date: LocalDate, settings: VitaminSettings, amount: String, note: String): DoseLine {
+    val from = settings.began[supplement]
+    return if (from != null && !date.isBefore(from)) DoseLine(supplement, true, amount, emptyMap(), note)
+    else DoseLine(supplement, false, "", emptyMap(), "Not begun yet — it joins the card on the day you start it.")
 }
 
 /** One supplement on one day for the Vitamins card: where it stands, and what it is (see [dosesOn]). */

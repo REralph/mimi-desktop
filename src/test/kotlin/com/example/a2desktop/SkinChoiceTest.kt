@@ -2,10 +2,12 @@ package com.example.a2desktop
 
 import com.example.a2desktop.link.LinkCareCommand
 import com.example.a2desktop.logic.EveningKind
+import com.example.a2desktop.logic.SeasonalUv
 import com.example.a2desktop.logic.SkinCareLog
 import com.example.a2desktop.logic.SkinState
 import com.example.a2desktop.logic.WorkSchedule
 import com.example.a2desktop.logic.WorkShift
+import com.example.a2desktop.logic.planRoutine
 import com.example.a2desktop.logic.planSkinCare
 import java.time.LocalDate
 import java.time.LocalTime
@@ -87,6 +89,77 @@ class SkinChoiceTest {
         val spaced = plan(SkinCareLog(glycolicNights = setOf(oct19), chosenKinds = mapOf(oct19.plusDays(1) to EveningKind.CALM)), 4).map { it.eveningKind }
         assertEquals(EveningKind.CALM, spaced[1], "chosen, though it would have been a rest night")
         assertEquals(EveningKind.REST, spaced[2], "the night after a serum, with no exfoliant due yet, is blank")
+    }
+
+    // ---- the evenings round a choice are arranged, so the order stays right (2026-12-01) ----
+
+    @Test fun aSerumChosenForTomorrowMakesTonightABlankRestNightInsteadOfTwoProductNightsInARow() {
+        assertEquals(EveningKind.GLYCOLIC, plan(SkinCareLog(), 1).single().eveningKind, "with no choice tonight is glycolic")
+        val days = plan(SkinCareLog(chosenKinds = mapOf(oct19.plusDays(1) to EveningKind.CALM)), 3)
+        assertEquals(EveningKind.REST, days[0].eveningKind, "a product tomorrow needs a blank night before it")
+        assertTrue(days[0].why.contains("you chose niacinamide for tomorrow"), days[0].why)
+        assertEquals(EveningKind.CALM, days[1].eveningKind, "the choice stands")
+        assertEquals(EveningKind.GLYCOLIC, days[2].eveningKind, "no exfoliant was used, so it is due again straight after")
+    }
+
+    @Test fun anExfoliatingNightChosenTwoNightsAheadKeepsTheNightsBeforeItFreeOfAnotherExfoliantAndSpacedFromIt() {
+        val kinds = plan(SkinCareLog(chosenKinds = mapOf(oct19.plusDays(2) to EveningKind.GLYCOLIC)), 5).map { it.eveningKind }
+        assertFalse(kinds[0].exfoliation, "tonight would have been glycolic, two nights before the chosen one")
+        assertFalse(kinds[1].exfoliation, "and so would tomorrow")
+        assertEquals(EveningKind.GLYCOLIC, kinds[2], "the choice stands")
+        assertEquals(EveningKind.REST, kinds[3], "the night after an exfoliating night is blank")
+        // chosen for tomorrow: tonight must not exfoliate either
+        val tomorrow = plan(SkinCareLog(chosenKinds = mapOf(oct19.plusDays(1) to EveningKind.TONER)), 3).map { it.eveningKind }
+        assertFalse(tomorrow[0].exfoliation)
+        assertEquals(EveningKind.TONER, tomorrow[1])
+    }
+
+    @Test fun aChoiceForARestNightOrOneAlreadyRecordedArrangesNothing() {
+        assertEquals(EveningKind.GLYCOLIC, plan(SkinCareLog(chosenKinds = mapOf(oct19.plusDays(1) to EveningKind.REST)), 2)[0].eveningKind, "a blank night after tonight needs nothing changed")
+        // tonight's own evening was chosen or ticked off: it is not arranged round tomorrow's
+        val chosenTonight = plan(SkinCareLog(chosenKinds = mapOf(oct19 to EveningKind.BRIGHTEN, oct19.plusDays(1) to EveningKind.CALM)), 2).map { it.eveningKind }
+        assertEquals(listOf(EveningKind.BRIGHTEN, EveningKind.CALM), chosenTonight, "two choices in a row are both kept")
+        val ticked = plan(SkinCareLog(glycolicNights = setOf(oct19), eveningsDone = setOf(oct19), chosenKinds = mapOf(oct19.plusDays(1) to EveningKind.CALM)), 2).map { it.eveningKind }
+        assertEquals(listOf(EveningKind.GLYCOLIC, EveningKind.CALM), ticked)
+    }
+
+    @Test fun eveningsBeforeTodayAreHistoryAndAreNotRearrangedByALaterChoice() {
+        val log = SkinCareLog(chosenKinds = mapOf(oct19.plusDays(1) to EveningKind.CALM))
+        val withToday = planSkinCare(oct19, 3, log, noWork, today = oct19.plusDays(1))
+        assertEquals(EveningKind.GLYCOLIC, withToday[0].eveningKind, "yesterday stays as it was planned")
+        assertEquals(EveningKind.CALM, withToday[1].eveningKind)
+    }
+
+    // ---- the pencil on an evening that has already gone records what was used ----
+
+    @Test fun aProductPickedForAnEveningThatHasGoneIsRecordedAsUsedNotJustPinned() {
+        val today = oct19.plusDays(3)
+        val gone = oct19.plusDays(1)
+        val start = SkinState(startedOn = oct19, confirmFrom = oct19)
+        val toner = start.chooseEvening(gone, EveningKind.TONER, today)
+        assertTrue(toner.log.doneOn(gone) && gone in toner.log.glycolicNights && gone in toner.log.tonerNights, "an exfoliating night is recorded")
+        assertTrue(toner.log.chosenKinds.isEmpty())
+        val serum = start.chooseEvening(gone, EveningKind.CALM, today)
+        assertEquals(EveningKind.CALM, serum.log.usedOn(gone))
+        assertTrue(serum.log.doneOn(gone))
+        // tonight and the evenings ahead are still only chosen
+        val tonight = start.chooseEvening(today, EveningKind.CALM, today)
+        assertFalse(tonight.log.doneOn(today))
+        assertEquals(EveningKind.CALM, tonight.log.chosenKinds[today])
+        // a rest night picked for a gone evening, and taking a choice back, are plain choices
+        val rest = start.chooseEvening(gone, EveningKind.REST, today)
+        assertFalse(rest.log.doneOn(gone))
+        assertEquals(EveningKind.REST, rest.log.chosenKinds[gone])
+        assertTrue(rest.chooseEvening(gone, null, today).log.chosenKinds.isEmpty())
+    }
+
+    @Test fun changingAGoneEveningToAProductNowReOrdersTheNightsAfterItInsteadOfBeingIgnored() {
+        val today = oct19.plusDays(3)
+        val yesterday = today.minusDays(1)
+        val start = SkinState(startedOn = oct19, confirmFrom = oct19) // nothing was ticked since the routine began, so every gone evening was dropped by the plan
+        fun tonight(state: SkinState) = planRoutine(today, state.startedOn, 0, state.log, noWork, SeasonalUv, state.confirmFrom).last().eveningKind
+        assertTrue(tonight(start.setChosen(yesterday, EveningKind.TONER)).exfoliation, "a bare choice on an unticked gone evening changed nothing: glycolic was planned again tonight")
+        assertEquals(EveningKind.REST, tonight(start.chooseEvening(yesterday, EveningKind.TONER, today)), "recorded, the night after it is blank")
     }
 
     // ---- what was ticked off wins ----

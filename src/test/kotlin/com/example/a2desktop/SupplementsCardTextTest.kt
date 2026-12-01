@@ -5,6 +5,7 @@ import com.example.a2desktop.logic.Supplement
 import com.example.a2desktop.logic.VitaminSettings
 import com.example.a2desktop.logic.planZinc
 import com.example.a2desktop.logic.vitaminEntries
+import com.example.a2desktop.ui.keepUnitsTogether
 import com.example.a2desktop.ui.supplementRowText
 import java.time.LocalDate
 import kotlin.test.Test
@@ -35,9 +36,19 @@ class SupplementsCardTextTest {
         }
     }
 
+    @Test fun aNumberStaysWithItsUnitWhenANameWraps() {
+        assertEquals("Vitamin D3 4,000 IU", keepUnitsTogether("Vitamin D3 4,000 IU"))
+        assertEquals("Zinc 25 mg and 5 g", keepUnitsTogether("Zinc 25 mg and 5 g"))
+        assertEquals("Vitamin K2", keepUnitsTogether("Vitamin K2"), "names with no amount are left as they are")
+        assertEquals("Omega-3 gummies", keepUnitsTogether("Omega-3 gummies"), "a word that only starts with a unit letter is not one")
+        assertEquals("L-Theanine + Lemon Balm", keepUnitsTogether("L-Theanine + Lemon Balm"))
+        // Only the space is swapped: the text is the same to anything that reads it.
+        entries().forEach { entry -> assertEquals(supplementRowText(entry), keepUnitsTogether(supplementRowText(entry)).replace(' ', ' ')) }
+    }
+
     @Test fun theNamesAndTheTimesOfDayAreTheOnesTheCardHadBefore() {
         assertEquals(
-            listOf("Vitamin D3 4,000 IU", "Vitamin K2", "Creatine", "Beef organs", "Zinc", "Magnesium + B6", "Omega-3", "L-Theanine + Lemon Balm", "Amino acids"),
+            listOf("Vitamin D3 4,000 IU", "Vitamin K2", "Morning shot", "Beef organs", "Zinc", "Magnesium + B6", "Omega-3", "L-Theanine + Lemon Balm", "Amino acids"),
             entries().filter { it.state.isOnTheDay }.map { supplementRowText(it) },
             "on a softgel, zinc, training Monday: the 400 IU tablet gives way to the softgel",
         )

@@ -1,5 +1,6 @@
 import com.example.a2desktop.data.DesktopStore
 import com.example.a2desktop.link.LinkSnapshot
+import com.example.a2desktop.ui.habitOverviewNumbers
 import java.io.File
 import java.time.LocalDate
 import kotlin.test.Test
@@ -28,6 +29,8 @@ class ParityTest {
         val dots: Map<Long, List<Long>>,
         val dotsFrom: Long,
         val dotsTo: Long,
+        /** Month Overview's small numbers as the phone works them out (date -> habit id -> number), for every year the dots cover. */
+        val numbers: Map<Long, Map<Long, Int>> = emptyMap(),
     )
 
     @Serializable
@@ -62,6 +65,20 @@ class ParityTest {
                 }
             }
             if (wrongDays > 3) problems += "[${scenario.name}] … and ${wrongDays - 3} more days with different dots"
+
+            // Month Overview's small numbers: the desktop works them out from ITS records with the same rule, and must print the same ones.
+            val firstYear = LocalDate.ofEpochDay(scenario.dotsFrom).year
+            val lastYear = LocalDate.ofEpochDay(scenario.dotsTo).year
+            val recorded = store.recordedDatesPerHabit()
+            val actualNumbers = HashMap<Long, Map<Long, Int>>()
+            for (year in firstYear..lastYear) {
+                habitOverviewNumbers(recorded, store.streakHabit?.id, year, store.today).forEach { (date, byHabit) -> actualNumbers[date.toEpochDay()] = byHabit }
+            }
+            if (actualNumbers != scenario.numbers) {
+                val differing = (actualNumbers.keys + scenario.numbers.keys).filter { actualNumbers[it] != scenario.numbers[it] }.sorted()
+                problems += "[${scenario.name}] Month Overview numbers differ on ${differing.size} day(s), first " +
+                    differing.take(3).joinToString { "${LocalDate.ofEpochDay(it)}: phone ${scenario.numbers[it]}, desktop ${actualNumbers[it]}" }
+            }
         }
         assertTrue(problems.isEmpty(), "The desktop disagrees with the phone:\n" + problems.joinToString("\n"))
     }

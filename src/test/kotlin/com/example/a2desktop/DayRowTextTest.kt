@@ -2,7 +2,6 @@ package com.example.a2desktop
 
 import com.example.a2desktop.data.DayItem
 import com.example.a2desktop.model.UpcomingKind
-import com.example.a2desktop.ui.doneNote
 import com.example.a2desktop.ui.isOverdue
 import com.example.a2desktop.ui.repeats
 import com.example.a2desktop.ui.typedEmoji
@@ -56,12 +55,6 @@ class DayRowTextTest {
         assertFalse(item(UpcomingKind.TASK, repeat = "One-time").repeats(), "what the phone calls a task done once is not a repeat")
         assertTrue(item(UpcomingKind.TASK, repeat = "Weekly").repeats(), "a label the PC can't read still says it comes round")
         assertTrue(item(UpcomingKind.TASK, repeat = "Tuesday").repeats(), "so does a weekday name")
-    }
-
-    @Test fun anUpcomingRowOnlyHasALineUnderItsTitleOnceItIsDone() {
-        assertNull(doneNote(null, today), "not done: nothing under the title (no 'Task', no repeat words)")
-        assertEquals("Done today", doneNote(today, today))
-        assertEquals("Done Tue 3 Nov", doneNote(LocalDate.of(2026, 11, 3), today))
     }
 
     @Test fun theNewestEmojiTypedOrPastedIsTheOneTaken() {

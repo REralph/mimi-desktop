@@ -34,7 +34,6 @@ import com.example.a2desktop.data.SkinCareStore
 import com.example.a2desktop.data.WeatherStore
 import com.example.a2desktop.logic.EveningKind
 import com.example.a2desktop.logic.WorkSchedule
-import com.example.a2desktop.logic.planRoutine
 import com.example.a2desktop.theme.GlassCard
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -43,44 +42,6 @@ private val planDayFmt = DateTimeFormatter.ofPattern("EEE d MMM")
 
 /** Nights worked out ahead on the page. */
 private const val PLAN_NIGHTS = 14
-
-/** One product the user has: what it is, and when it is used. */
-private class OwnedProduct(
-    val chip: String,
-    val color: Color,
-    val name: String,
-    val kind: String,
-    val whenToUse: String,
-    val note: String,
-)
-
-private val ownedProducts = listOf(
-    OwnedProduct(
-        "G", GlycolicColor, "Findley Glycolic acid + Vitamin C", "Exfoliating treatment",
-        "Evenings only. One of at most 2 exfoliating nights a week, taking turns with the toner — never both on one night, never two exfoliating nights in a row. A blank night follows. Planned for nights when tomorrow's sun is low or you aren't out in it.",
-        "Some Findley glycolic serums also list retinol — check your bottle. If yours does, it is a strong night on its own.",
-    ),
-    OwnedProduct(
-        "T", TonerColor, "The Ordinary Glycolic Acid 7% Exfoliating Toner", "Exfoliating toner",
-        "Evenings only, taking turns with the Findley treatment and counting towards the same 2 a week. The Ordinary says: start at 2–3 times a week, patch test first, don't combine it with other direct acids in the same routine, and use sunscreen and limit sun while using it and for a week after.",
-        "Skip it on sensitive, peeling or sore skin.",
-    ),
-    OwnedProduct(
-        "C", BrightenColor, "Minimalist Vitamin C 10%", "Brightening serum",
-        "Evenings, on serum nights — taking turns with the niacinamide, and together with it on your heavier night (code NC). Never on an exfoliating night, and the night after a serum night is blank.",
-        "Usually a morning serum; kept to evenings because that's when you use your products.",
-    ),
-    OwnedProduct(
-        "N", CalmColor, "The Ordinary Niacinamide 10% + Zinc 1%", "Calming, tone-evening serum",
-        "Evenings, on serum nights — taking turns with the Vitamin C, and together with it on your heavier night (code NC).",
-        "Fine in the morning too, but your mornings stay light.",
-    ),
-    OwnedProduct(
-        "M", RestColor, "CeraVe Moisturising Cream", "Moisturiser",
-        "The last step on every evening that has something on — and the only thing in your light morning. Rest nights are left blank; add it then only if your skin feels dry.",
-        "",
-    ),
-)
 
 /**
  * The Skin care page: the products the user has and when each is used, any extra products they add, the
@@ -93,7 +54,7 @@ fun SkinCarePage(skin: SkinCareStore, weather: WeatherStore, work: WorkSchedule,
     Row(modifier = Modifier.fillMaxSize().padding(24.dp), horizontalArrangement = Arrangement.spacedBy(24.dp)) {
         ScrollColumn(modifier = Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
             PageHeader(title = "Skin care", subtitle = "Evenings only — mornings stay light", modifier = Modifier.devRef("4.1", "Page header"))
-            ProductsCard()
+            ProductsCard(skin)
             OtherProductsCard(skin)
         }
         ScrollColumn(modifier = Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -105,10 +66,11 @@ fun SkinCarePage(skin: SkinCareStore, weather: WeatherStore, work: WorkSchedule,
 }
 
 @Composable
-private fun ProductsCard() {
+private fun ProductsCard(skin: SkinCareStore) {
     GlassCard(modifier = Modifier.fillMaxWidth().devRef("4.2", "Your products")) {
         CardTitle("Your products")
-        ownedProducts.forEachIndexed { index, product ->
+        val mine = ownedProducts.filter { it.product !in skin.retired }
+        mine.forEachIndexed { index, product ->
             if (index > 0) HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f), modifier = Modifier.padding(vertical = 10.dp))
             Row(verticalAlignment = Alignment.Top) {
                 Box(
@@ -139,6 +101,15 @@ private fun ProductsCard() {
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
+        }
+        if (skin.retired.isNotEmpty()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f), modifier = Modifier.padding(vertical = 10.dp))
+            Text(
+                "Taken off your list: ${ownedProducts.filter { it.product in skin.retired }.joinToString(", ") { it.name }}. The plan leaves them out. Put one back with the ⚙ button on the Calendar's Skin care card.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.devRef("4.2.1", "Products taken off the list"),
+            )
         }
     }
 }
@@ -287,7 +258,7 @@ private fun NightsCard(skin: SkinCareStore, weather: WeatherStore, work: WorkSch
     val log = skin.log
     val forecast = weather.forecast
     val uv = remember(forecast) { weather.uvLookup() }
-    val plan = remember(today, skin.startedOn, skin.confirmFrom, log, work, uv) { planRoutine(today, skin.startedOn, EVENINGS_AHEAD_DAYS - 1, log, work, uv, skin.confirmFrom) }
+    val plan = remember(today, skin.startedOn, skin.confirmFrom, log, skin.retired, work, uv) { skin.plan(today, EVENINGS_AHEAD_DAYS - 1, work, uv) }
     val rows = remember(today, log, work, plan, uv) { eveningRows(today, log, work, plan, uv) }
     GlassCard(modifier = Modifier.fillMaxWidth().devRef("4.6", "Evenings list (scrolls)")) {
         CardTitle("Evenings — past and next ${EVENINGS_AHEAD_DAYS}")

@@ -9,6 +9,8 @@ import androidx.compose.runtime.snapshots.Snapshot
 import com.example.a2desktop.link.AddEventChange
 import com.example.a2desktop.link.AddTaskChange
 import com.example.a2desktop.link.CareChange
+import com.example.a2desktop.link.LINK_FEATURE_ADDED_SUPPLEMENTS
+import com.example.a2desktop.link.LINK_FEATURE_BEGUN_SUPPLEMENTS
 import com.example.a2desktop.link.LINK_FEATURE_CARE_STAMPS
 import com.example.a2desktop.link.DeleteEventChange
 import com.example.a2desktop.link.DeleteTaskChange
@@ -20,12 +22,14 @@ import com.example.a2desktop.link.UpdateEventChange
 import com.example.a2desktop.link.UpdateTaskChange
 import com.example.a2desktop.link.LinkSnapshot
 import com.example.a2desktop.logic.CareState
+import com.example.a2desktop.logic.CopyDataInput
 import com.example.a2desktop.logic.computeHabitStreaks
 import com.example.a2desktop.logic.currentHabitStreakLength
 import com.example.a2desktop.logic.habitDisplayLine
 import com.example.a2desktop.logic.habitsOnDate
 import com.example.a2desktop.logic.WorkSchedule
 import com.example.a2desktop.logic.buildWorkSchedule
+import com.example.a2desktop.logic.careDayOf
 import com.example.a2desktop.logic.streakConflictingIds
 import com.example.a2desktop.logic.totalForPeriod
 import com.example.a2desktop.model.CalendarEvent
@@ -40,6 +44,7 @@ import com.example.a2desktop.model.UpcomingItem
 import com.example.a2desktop.model.UpcomingKind
 import com.example.a2desktop.model.WorkoutSession
 import java.time.LocalDate
+import java.time.LocalDateTime
 
 /** One line of the Calendar's Information card — the habit (for its colour) and its finished text. */
 data class InfoLine(val habit: Habit, val text: String)
@@ -64,8 +69,16 @@ enum class DataSource {
  * [loadSampleData], for previews and tests. Both go through [applySnapshot], so there is one code
  * path to trust.
  */
-class DesktopStore(today: LocalDate = LocalDate.now()) {
+class DesktopStore(today: LocalDate = LocalDate.now(), careToday: LocalDate = today) {
     var today by mutableStateOf(today)
+        private set
+
+    /**
+     * The day the Supplements and the Skin care count as "today" (2026-11-28): the same as [today] except from midnight to 03:00, when the evening still going is the day before's
+     * (see [careDayOf]) — so what is ticked then lands on that day, and the cards move on to the new one by themselves at 03:00. The app sets it from the clock as it opens and every few seconds after
+     * ([refreshToday]); a store made with just a date (the tests) keeps the two the same.
+     */
+    var careToday by mutableStateOf(careToday)
         private set
     var habits by mutableStateOf<List<Habit>>(emptyList())
         private set
@@ -93,6 +106,12 @@ class DesktopStore(today: LocalDate = LocalDate.now()) {
 
     /** Whether the phone keeps when each thing in the care record last changed, so it can be told when a waiting change was made. */
     val phoneStampsCare: Boolean get() = LINK_FEATURE_CARE_STAMPS in phoneFeatures
+
+    /** Whether the phone keeps the clove and the garlic as supplements of its own (see [LINK_FEATURE_BEGUN_SUPPLEMENTS]), so the ones added by hand here can be handed over to it. */
+    val phoneKeepsBegunSupplements: Boolean get() = LINK_FEATURE_BEGUN_SUPPLEMENTS in phoneFeatures
+
+    /** Whether the phone keeps the supplements added with the + button in its care record (see [LINK_FEATURE_ADDED_SUPPLEMENTS]), so this PC's list and the phone's are one. */
+    val phoneKeepsAddedSupplements: Boolean get() = LINK_FEATURE_ADDED_SUPPLEMENTS in phoneFeatures
 
     /** When the user works — the start/end times the phone shares from their Fourth Better app. */
     var workSchedule by mutableStateOf(WorkSchedule.EMPTY)
@@ -139,9 +158,12 @@ class DesktopStore(today: LocalDate = LocalDate.now()) {
         }
     }
 
-    fun refreshToday() {
-        val now = LocalDate.now()
-        if (now != today) today = now
+    /** Moves [today] and [careToday] on to what the clock says ([now]; the real clock unless a test passes one). */
+    fun refreshToday(now: LocalDateTime = LocalDateTime.now()) {
+        val date = now.toLocalDate()
+        if (date != today) today = date
+        val care = careDayOf(now)
+        if (care != careToday) careToday = care
     }
 
     val streakHabit: Habit? get() = habits.firstOrNull { it.isStreak }
@@ -165,6 +187,7 @@ class DesktopStore(today: LocalDate = LocalDate.now()) {
                 goalStartMode = runCatching { GoalStartMode.valueOf(h.goalStartMode) }.getOrDefault(GoalStartMode.LAST_RECORDED),
                 goalStartDateEpochDay = h.goalStartDateEpochDay,
                 goalCompletionDateEpochDay = h.goalCompletionDateEpochDay,
+                nickname = h.nickname,
             )
         }
         val newLogs = HashMap<LocalDate, Set<Long>>()
@@ -353,6 +376,33 @@ class DesktopStore(today: LocalDate = LocalDate.now()) {
         }
         return result
     }
+
+    /**
+     * Every date each habit was ACTUALLY recorded, full history, oldest first — the same as the phone's `HabitStatsTracker.recordedDatesPerHabit`, which the Month Overview's small numbers are worked out from (see
+     * [com.example.a2desktop.ui.habitOverviewNumbers]). An ordinary habit's dates are the days it was logged (future-dated records included); the streak habit's are its derived days up to today — it is
+     * the absence of a conflicting habit, so that is the only way it can be counted, and it matches what the Calendar paints.
+     */
+    fun recordedDatesPerHabit(): Map<Long, List<LocalDate>> {
+        val out = HashMap<Long, List<LocalDate>>()
+        val byHabit = HashMap<Long, MutableList<LocalDate>>()
+        logs.forEach { (date, ids) -> ids.forEach { id -> byHabit.getOrPut(id) { mutableListOf() }.add(date) } }
+        byHabit.forEach { (id, dates) -> out[id] = dates.sorted() }
+        val streak = streakHabit
+        if (streak != null) out[streak.id] = derivedByDate().filter { (day, ids) -> streak.id in ids && !day.isAfter(today) }.keys.sorted()
+        return out
+    }
+
+    /**
+     * What Settings → Copy data is made from (see [com.example.a2desktop.logic.buildDataOnly]): the habits in the phone's order, every day each one counts for up to today with the streak habit derived the
+     * way the Calendar shows it (the phone's own export reads the same thing), the events and the workouts the phone sent.
+     */
+    fun copyDataInput() = CopyDataInput(
+        today = today,
+        habits = habits.sortedWith(compareBy({ it.sortOrder }, { it.id })),
+        habitsByDate = derivedByDate().filterKeys { !it.isAfter(today) }.filterValues { it.isNotEmpty() },
+        events = events.toList(),
+        sessions = sessions.toList(),
+    )
 
     fun infoLines(): List<InfoLine> {
         val derived = derivedByDate()

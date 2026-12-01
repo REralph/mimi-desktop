@@ -15,3 +15,7 @@ replay_pid*.log
 
 # scratch work
 wip/
+
+# Never public: the companion's pose library and the tools that made it (personal)
+src/main/resources/poses/
+tools/poses/

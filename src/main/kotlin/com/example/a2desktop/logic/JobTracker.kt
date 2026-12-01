@@ -1,6 +1,8 @@
 package com.example.a2desktop.logic
 
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
 import java.util.Locale
 import kotlinx.serialization.Serializable
 
@@ -396,6 +398,8 @@ data class JobRow(
     val isNew: Boolean = false,
     /** Other folders that are the same job as [folder] (see [folderFamilies]); the row stands for all of them. */
     val alsoFolders: List<FolderJob> = emptyList(),
+    /** The boxes: which stages the job has been through (see [stagesOf]); [status] is their one-word summary. */
+    val stages: JobStages = JobStages(),
 )
 
 // ---- Numbers and letters ----
@@ -472,6 +476,91 @@ fun statusFromEvents(events: List<JobEvent>): JobStatus? {
     }
 }
 
+// ---- Stages: the boxes ----
+
+/** The boxes a job can light, in the order a job goes through them; [JobStatus.REJECTED] (shown "Unsuccessful") is how it can end instead. */
+val JOB_STAGES: List<JobStatus> = listOf(JobStatus.APPLIED, JobStatus.INTERVIEW, JobStatus.OFFER, JobStatus.ACCEPTED, JobStatus.REJECTED)
+
+/**
+ * Which stages a job has been through. A job that got to the interview and then went unsuccessful has [applied], [interview] and [unsuccessful]
+ * lit and [offer] and [accepted] dim — the whole journey, not just where it ended. [status] is the one word for the filters and the summary.
+ */
+data class JobStages(
+    val applied: Boolean = false,
+    val interview: Boolean = false,
+    val offer: Boolean = false,
+    val accepted: Boolean = false,
+    val unsuccessful: Boolean = false,
+) {
+    fun has(stage: JobStatus): Boolean = when (stage) {
+        JobStatus.APPLIED -> applied
+        JobStatus.INTERVIEW -> interview
+        JobStatus.OFFER -> offer
+        JobStatus.ACCEPTED -> accepted
+        JobStatus.REJECTED -> unsuccessful
+        JobStatus.NOT_SEEN -> false
+    }
+
+    fun set(stage: JobStatus, on: Boolean): JobStages = when (stage) {
+        JobStatus.APPLIED -> copy(applied = on)
+        JobStatus.INTERVIEW -> copy(interview = on)
+        JobStatus.OFFER -> copy(offer = on)
+        JobStatus.ACCEPTED -> copy(accepted = on)
+        JobStatus.REJECTED -> copy(unsuccessful = on)
+        JobStatus.NOT_SEEN -> this
+    }
+
+    /** Where it stands in one word: Accepted beats Unsuccessful beats Offer, Interview, Applied; nothing lit is "No email yet". */
+    val status: JobStatus
+        get() = when {
+            accepted -> JobStatus.ACCEPTED
+            unsuccessful -> JobStatus.REJECTED
+            offer -> JobStatus.OFFER
+            interview -> JobStatus.INTERVIEW
+            applied -> JobStatus.APPLIED
+            else -> JobStatus.NOT_SEEN
+        }
+}
+
+/**
+ * The stages of a job, from everything that says. **The emails and the folder**: Applied once there is any email about it; Interview if an email
+ * invited you (or, with no email at all, the folder is in Interview Stage) — whatever happened later; Offer if an email offered; Unsuccessful if the
+ * newest verdict email is a rejection (or, with no email at all, the folder is in Rejected). A later interview or offer email after a rejection
+ * means it is not unsuccessful (the newest verdict wins, as before). **[legacy]** is a whole-status choice made before the boxes ("set to Interview"):
+ * it still means that status exactly — the stages above it are dim, Unsuccessful is lit only for a legacy Unsuccessful. **[marks]** are the boxes
+ * you lit or dimmed by hand, which win over everything. A later stage lights the ones before it unless you dimmed them (Unsuccessful and Accepted
+ * both mean you applied; Accepted means you had an offer).
+ */
+fun stagesOf(events: List<JobEvent>, folder: FolderJob?, legacy: JobStatus?, marks: Map<JobStatus, Boolean>): JobStages {
+    val kinds = events.map { it.kind }.toSet()
+    val hint = if (events.isEmpty()) folder?.folderStatus else null // a folder's say-so only counts when no email says anything
+    val history = JobStages(
+        applied = events.isNotEmpty(),
+        interview = EmailKind.INTERVIEW in kinds || hint == JobStatus.INTERVIEW,
+        offer = EmailKind.OFFER in kinds,
+        unsuccessful = statusFromEvents(events) == JobStatus.REJECTED || hint == JobStatus.REJECTED,
+    )
+    val rank = mapOf(JobStatus.APPLIED to 1, JobStatus.INTERVIEW to 2, JobStatus.OFFER to 3, JobStatus.ACCEPTED to 4)
+    var stages = when (legacy) {
+        null -> history
+        JobStatus.NOT_SEEN -> JobStages()
+        JobStatus.REJECTED -> history.copy(unsuccessful = true)
+        else -> {
+            val r = rank.getValue(legacy)
+            JobStages(
+                applied = true,
+                interview = (history.interview && r >= 2) || legacy == JobStatus.INTERVIEW,
+                offer = (history.offer && r >= 3) || legacy == JobStatus.OFFER || legacy == JobStatus.ACCEPTED,
+                accepted = legacy == JobStatus.ACCEPTED,
+            )
+        }
+    }
+    for ((stage, on) in marks) stages = stages.set(stage, on)
+    if (stages.accepted && JobStatus.OFFER !in marks) stages = stages.copy(offer = true)
+    if ((stages.interview || stages.offer || stages.accepted || stages.unsuccessful) && JobStatus.APPLIED !in marks) stages = stages.copy(applied = true)
+    return stages
+}
+
 private val subjectNoise = Regex("""^(?:(?:re|fwd?|fw)\s*:\s*)+""", IC)
 
 private fun cleanSubject(subject: String) = subjectNoise.replace(subject.trim(), "").trim()
@@ -519,6 +608,7 @@ fun deriveJobs(
     events: List<AccountEvent>,
     overrides: Map<String, JobStatus> = emptyMap(),
     hidden: Set<String> = emptySet(),
+    marks: Map<String, Map<JobStatus, Boolean>> = emptyMap(),
 ): List<JobRow> {
     val families = folderFamilies(folderJobs)
     val familyOf = families.flatMap { family -> family.map { it.key to family.first().key } }.toMap()
@@ -540,7 +630,7 @@ fun deriveJobs(
     val rows = ArrayList<JobRow>()
     for (family in families) {
         val primary = family.first()
-        rows += buildRow(primary.key, primary.title, primary, byFolder[primary.key].orEmpty(), overrides, family.drop(1))
+        rows += buildRow(primary.key, primary.title, primary, byFolder[primary.key].orEmpty(), overrides, marks, family.drop(1))
     }
 
     // The rest: one row per cluster of threads about the same job.
@@ -554,12 +644,12 @@ fun deriveJobs(
         val all = cluster.flatMap { it.events }
         if (all.isEmpty()) return@forEach
         val key = "mail:${cluster.first().account.lowercase(Locale.ROOT)}:${cluster.minOf { it.threadId }}"
-        rows += buildRow(key, jobNameOf(all), null, cluster, overrides)
+        rows += buildRow(key, jobNameOf(all), null, cluster, overrides, marks)
     }
     return rows.filter { row -> (listOf(row.key) + row.alsoFolders.map { it.key }).none { it in hidden } }
 }
 
-private fun buildRow(key: String, title: String, folder: FolderJob?, threads: List<MailThread>, overrides: Map<String, JobStatus>, also: List<FolderJob> = emptyList()): JobRow {
+private fun buildRow(key: String, title: String, folder: FolderJob?, threads: List<MailThread>, overrides: Map<String, JobStatus>, marks: Map<String, Map<JobStatus, Boolean>>, also: List<FolderJob> = emptyList()): JobRow {
     val tagged = threads.flatMap { t -> t.events.map { AccountEvent(t.account, it) } }
     val events = tagged.map { it.event }.sortedBy { it.dateMillis }
     val auto = statusFromEvents(events)
@@ -567,9 +657,12 @@ private fun buildRow(key: String, title: String, folder: FolderJob?, threads: Li
     val account = tagged.firstOrNull { it.event === last }?.account
     // A status the user set on any folder of the job counts (the row stands for them all).
     val override = overrides[key] ?: also.firstNotNullOfOrNull { overrides[it.key] }
-    val status = override ?: auto ?: folder?.folderStatus ?: JobStatus.NOT_SEEN
+    // The boxes you lit or dimmed by hand, on this row or on either folder of the job.
+    val myMarks = marks[key] ?: also.firstNotNullOfOrNull { marks[it.key] } ?: emptyMap()
+    val stages = stagesOf(events, folder, override, myMarks)
+    val status = stages.status
     val made = (listOfNotNull(folder) + also).map { it.createdMillis }.filter { it > 0 }.minOrNull() ?: 0L
-    return JobRow(key, title, folder, account, auto, status, override != null, last, folderNote(folder, auto), events, appliedMillis = appliedAt(events, made), alsoFolders = also)
+    return JobRow(key, title, folder, account, auto, status, override != null || myMarks.isNotEmpty(), last, folderNote(folder, auto), events, appliedMillis = appliedAt(events, made), alsoFolders = also, stages = stages)
 }
 
 /**
@@ -582,9 +675,28 @@ fun appliedAt(events: List<JobEvent>, folderCreatedMillis: Long): Long {
     return applied ?: events.minOfOrNull { it.dateMillis } ?: folderCreatedMillis
 }
 
-/** The jobs with the one applied for most recently first; jobs with no date at all last, and jobs on the same date by name. */
-fun orderByApplied(rows: List<JobRow>): List<JobRow> =
-    rows.sortedWith(compareByDescending<JobRow> { it.appliedMillis }.thenBy { it.title.lowercase(Locale.ROOT) })
+/**
+ * Whether [row] is filed at the very bottom of the list: it came to nothing (its status is Unsuccessful) and it was applied for more than a month before
+ * [nowMillis] ("a month" is a calendar month, so on 18 December that is anything applied for before 18 November). A job with no known date is never
+ * old, and a job that is going somewhere — applied, interview, offer, accepted — never is either, however long ago it was applied for.
+ */
+fun isOldUnsuccessful(row: JobRow, nowMillis: Long, zone: ZoneId = ZoneId.systemDefault()): Boolean {
+    if (row.status != JobStatus.REJECTED || row.appliedMillis <= 0) return false
+    val aMonthAgo = Instant.ofEpochMilli(nowMillis).atZone(zone).minusMonths(1).toInstant().toEpochMilli()
+    return row.appliedMillis < aMonthAgo
+}
+
+/**
+ * The jobs with the one applied for most recently first; jobs with no date at all last, and jobs on the same date by name — except that the jobs that came
+ * to nothing long ago ([isOldUnsuccessful] at [nowMillis]) are put right at the bottom, in the same order among themselves, so the list you look at is the
+ * live ones and the news (offers and accepted jobs stay up with the rest, however old).
+ */
+fun orderByApplied(rows: List<JobRow>, nowMillis: Long = System.currentTimeMillis(), zone: ZoneId = ZoneId.systemDefault()): List<JobRow> =
+    rows.sortedWith(
+        compareBy<JobRow> { isOldUnsuccessful(it, nowMillis, zone) }
+            .thenByDescending { it.appliedMillis }
+            .thenBy { it.title.lowercase(Locale.ROOT) },
+    )
 
 /** What to say when the folder and the emails disagree — never moves anything, only points it out. */
 internal fun folderNote(folder: FolderJob?, auto: JobStatus?): String? {

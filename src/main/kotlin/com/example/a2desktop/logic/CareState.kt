@@ -143,6 +143,15 @@ data class SkinState(
         return if (kind != null && withChoice.log.doneOn(date) && withChoice.log.usedOn(date) != kind) withChoice.setUsed(date, kind) else withChoice
     }
 
+    /**
+     * What the pencil does when [kind] is picked for [date]'s evening, [today] being the day it is now. An evening still to come, or tonight, is CHOSEN ([setChosen]): the plan keeps it and arranges the
+     * nights round it. An evening that is already gone can only have been what the user really used, so a product picked for it is RECORDED ([setUsed]): it counts as done and the nights after it are
+     * worked out from it at once (an unticked evening that has gone is dropped by the plan, so a bare choice there changed nothing). A rest night picked for a gone evening, and taking a choice back (null),
+     * are plain choices, as before.
+     */
+    fun chooseEvening(date: LocalDate, kind: EveningKind?, today: LocalDate): SkinState =
+        if (kind != null && kind != EveningKind.REST && date.isBefore(today)) setUsed(date, kind) else setChosen(date, kind)
+
     /** For when an exfoliant was used (or wasn't) on a night other than the plan said; [exfoliant] is which one. */
     fun setExfoliationNight(date: LocalDate, used: Boolean, exfoliant: Product = Product.GLYCOLIC): SkinState {
         val now = log
@@ -252,6 +261,10 @@ data class VitaminState(
     val tickFrom: LocalDate? = null,
     /** The day confirming began (the first day the app ran with it). */
     val trackedFrom: LocalDate? = null,
+    /** The supplements the user added with the + button, on either app, in the order they were added (2026-12-01): they travel in the record like everything else in it. */
+    val added: List<AddedSupplement> = emptyList(),
+    /** Which doses of those were ticked as taken: day -> dose keys ("c3#0": the supplement's id, then which of its doses). */
+    val addedTaken: Map<LocalDate, Set<String>> = emptyMap(),
 ) {
     /**
      * Sets [supplement] on [date] to taken (true), not taken (false), or forgets what was said (null). Only that supplement on only
@@ -281,6 +294,41 @@ data class VitaminState(
     fun ensureStarted(today: LocalDate): VitaminState =
         if (trackedFrom != null && tickFrom != null) this else copy(trackedFrom = trackedFrom ?: today, tickFrom = tickFrom ?: today)
 
+    /**
+     * Says the day [supplement] was begun ([date]) — it is on the card from then on — or, with a null [date], that it is not begun (not on the card at all). Only the [BEGUN_SUPPLEMENTS] can be; any other
+     * changes nothing.
+     */
+    fun setBegan(supplement: Supplement, date: LocalDate?): VitaminState {
+        if (supplement !in BEGUN_SUPPLEMENTS) return this
+        val next = if (date == null) settings.began - supplement else settings.began + (supplement to date)
+        return if (next == settings.began) this else copy(settings = settings.copy(began = next))
+    }
+
+    /** Adds [item] to the supplements the user added, or replaces the one with the same id (keeping its place in the order). */
+    fun setAdded(item: AddedSupplement): VitaminState {
+        val at = added.indexOfFirst { it.id == item.id }
+        val next = if (at < 0) added + item else added.toMutableList().also { it[at] = item }
+        return if (next == added) this else copy(added = next)
+    }
+
+    /** Takes the added supplement [id] away, with its ticks. */
+    fun removeAdded(id: String): VitaminState {
+        if (added.none { it.id == id }) return this
+        val prefix = "$id#"
+        return copy(
+            added = added.filterNot { it.id == id },
+            addedTaken = addedTaken.mapValues { (_, keys) -> keys.filterNot { it.startsWith(prefix) }.toSet() }.filterValues { it.isNotEmpty() },
+        )
+    }
+
+    /** Ticks the added dose [key] on [date] as taken, or takes the tick back. Only that dose on only that day changes. */
+    fun setAddedTaken(date: LocalDate, key: String, taken: Boolean): VitaminState {
+        val now = addedTaken[date].orEmpty()
+        val next = if (taken) now + key else now - key
+        if (next == now) return this
+        return copy(addedTaken = if (next.isEmpty()) addedTaken - date else addedTaken + (date to next))
+    }
+
     /** Makes the change a [LinkCareCommand] asks for (an op that isn't a supplements one, or isn't understood, changes nothing). */
     fun apply(cmd: LinkCareCommand): VitaminState {
         val date = cmd.date?.let(LocalDate::ofEpochDay)
@@ -295,6 +343,18 @@ data class VitaminState(
             "vit.softgelDays" -> cmd.count?.let { setSoftgelDays(it) } ?: this
             "vit.organs" -> cmd.count?.let { setOrganCapsules(it) } ?: this
             "vit.start" -> if (date != null) ensureStarted(date) else this
+            "vit.begin" -> {
+                val supplement = cmd.supplement?.let { name -> Supplement.entries.firstOrNull { it.name == name } }
+                when {
+                    supplement == null -> this
+                    cmd.flag == false -> setBegan(supplement, null)
+                    date != null -> setBegan(supplement, date)
+                    else -> this
+                }
+            }
+            "vit.addedSet" -> cmd.added?.toAdded()?.let { setAdded(it) } ?: this
+            "vit.addedRemove" -> cmd.name?.let { removeAdded(it) } ?: this
+            "vit.addedTake" -> if (date != null && cmd.name != null && cmd.flag != null) setAddedTaken(date, cmd.name, cmd.flag) else this
             else -> this
         }
     }
@@ -313,10 +373,14 @@ data class VitaminState(
                 magnesiumTablets = if (settings.magnesiumTablets == defaults.magnesiumTablets) incoming.settings.magnesiumTablets else settings.magnesiumTablets,
                 softgelDays = if (settings.softgelDays == defaults.softgelDays) incoming.settings.softgelDays else settings.softgelDays,
                 organCapsules = if (settings.organCapsules == defaults.organCapsules) incoming.settings.organCapsules else settings.organCapsules,
+                began = incoming.settings.began + settings.began, // a day this one already holds wins
             ),
             marks = merged.filterValues { it.isNotEmpty() },
             tickFrom = earliest(tickFrom, incoming.tickFrom),
             trackedFrom = earliest(trackedFrom, incoming.trackedFrom),
+            // The supplements added on either side are all kept (this one's own copy of one that both have wins), and so is every tick.
+            added = added + incoming.added.filter { extra -> added.none { it.id == extra.id } },
+            addedTaken = (incoming.addedTaken.keys + addedTaken.keys).associateWith { incoming.addedTaken[it].orEmpty() + addedTaken[it].orEmpty() }.filterValues { it.isNotEmpty() },
         )
     }
 
@@ -325,9 +389,12 @@ data class VitaminState(
         magnesiumTablets = settings.tablets,
         softgelDays = settings.softgelDaysPerWeek,
         organCapsules = settings.organs,
+        began = settings.began.entries.sortedBy { it.value }.associate { it.key.name to it.value.toEpochDay() },
         trackedFrom = trackedFrom?.toEpochDay(),
         tickFrom = tickFrom?.toEpochDay(),
         marks = marks.entries.sortedBy { it.key }.associate { (day, byVitamin) -> day.toEpochDay() to byVitamin.entries.associate { it.key.name to it.value } },
+        added = added.map { it.toWire() },
+        addedTaken = addedTaken.entries.sortedBy { it.key }.associate { (day, keys) -> day.toEpochDay() to keys.sorted() },
     )
 
     companion object {
@@ -337,6 +404,8 @@ data class VitaminState(
                 magnesiumTablets = doc.magnesiumTablets.coerceIn(1, 3),
                 softgelDays = doc.softgelDays.coerceIn(1, MAX_SOFTGEL_DAYS),
                 organCapsules = doc.organCapsules.coerceIn(1, ORGAN_LABEL_CAPSULES),
+                // A name this version doesn't know (or one that can't be begun) is just skipped.
+                began = doc.began.mapNotNull { (name, day) -> Supplement.entries.firstOrNull { it.name == name && it in BEGUN_SUPPLEMENTS }?.let { it to LocalDate.ofEpochDay(day) } }.toMap(),
             ),
             marks = doc.marks.mapNotNull { (day, byName) ->
                 // A name this version doesn't know is just skipped.
@@ -345,6 +414,8 @@ data class VitaminState(
             }.toMap(),
             tickFrom = doc.tickFrom?.let(LocalDate::ofEpochDay),
             trackedFrom = doc.trackedFrom?.let(LocalDate::ofEpochDay),
+            added = doc.added.mapNotNull { it.toAdded() }.distinctBy { it.id },
+            addedTaken = doc.addedTaken.mapNotNull { (day, keys) -> if (keys.isEmpty()) null else LocalDate.ofEpochDay(day) to keys.toSet() }.toMap(),
         )
     }
 }
@@ -392,6 +463,11 @@ fun careKeysOf(cmd: LinkCareCommand): List<String> {
         "vit.magnesium" -> listOf("vit:setting:magnesium")
         "vit.softgelDays" -> listOf("vit:setting:softgelDays")
         "vit.organs" -> listOf("vit:setting:organs")
+        "vit.begin" -> if (cmd.supplement != null) listOf("vit:setting:began:${cmd.supplement}") else emptyList()
+        // An added supplement is one thing (its name, its times of day); each tick on one of its doses is a thing of its own.
+        "vit.addedSet" -> cmd.added?.id?.let { listOf("vit:added:$it") }.orEmpty()
+        "vit.addedRemove" -> cmd.name?.let { listOf("vit:added:$it") }.orEmpty()
+        "vit.addedTake" -> if (day != null && cmd.name != null) listOf("vit:atake:$day:${cmd.name}") else emptyList()
         else -> emptyList()
     }
 }
@@ -425,5 +501,12 @@ fun careChangedKeys(before: CareState, after: CareState): Set<String> {
     if (bs.magnesiumTablets != ns.magnesiumTablets) keys += "vit:setting:magnesium"
     if (bs.softgelDays != ns.softgelDays) keys += "vit:setting:softgelDays"
     if (bs.organCapsules != ns.organCapsules) keys += "vit:setting:organs"
+    (bs.began.keys + ns.began.keys).filter { bs.began[it] != ns.began[it] }.forEach { keys += "vit:setting:began:${it.name}" }
+    val addedBefore = before.vitamins.added.associateBy { it.id }
+    val addedAfter = after.vitamins.added.associateBy { it.id }
+    (addedBefore.keys + addedAfter.keys).filter { addedBefore[it] != addedAfter[it] }.forEach { keys += "vit:added:$it" }
+    val tb = before.vitamins.addedTaken
+    val ta = after.vitamins.addedTaken
+    (tb.keys + ta.keys).forEach { day -> tb[day].orEmpty().differsFrom(ta[day].orEmpty()).forEach { key -> keys += "vit:atake:${day.toEpochDay()}:$key" } }
     return keys
 }

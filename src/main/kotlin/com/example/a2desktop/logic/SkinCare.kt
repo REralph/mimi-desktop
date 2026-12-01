@@ -255,6 +255,10 @@ fun planRoutine(
     return planSkinCare(start, (ChronoUnit.DAYS.between(start, today) + ahead + 1).toInt().coerceAtLeast(1), log, work, uv, confirmFrom, today)
 }
 
+/** The evening the user chose for [date], if they did and nothing else is recorded for it (what was ticked off wins over a choice). */
+private fun chosenAhead(log: SkinCareLog, date: LocalDate, used: Set<LocalDate>): EveningKind? =
+    log.chosenKinds[date]?.takeIf { date !in used && date !in log.eveningKinds }
+
 /** The serum that follows [last] one: niacinamide, then Vitamin C, then BOTH (the heavier night), then round again. */
 private fun nextSerum(last: EveningKind?, date: LocalDate): EveningKind = when (last) {
     EveningKind.CALM -> EveningKind.BRIGHTEN
@@ -311,6 +315,12 @@ fun planSkinCare(
         val chosen = log.chosenKinds[date]
         val recorded = log.eveningKinds[date]?.takeIf { !it.exfoliation } ?: chosen?.takeIf { !it.exfoliation }
         val chosenExfoliant = chosen?.takeIf { it.exfoliation && !alreadyUsed && date !in log.eveningKinds }
+        // The evenings the user chose for the nights just AFTER this one (the pencil): an evening nobody chose or recorded is arranged round them, so the order stays right however the pencil was used.
+        // A serum chosen for tomorrow can't follow another product night (the night after one is blank), so this one is a rest night; an exfoliating night chosen for tomorrow or the day after leaves no room
+        // for one now (the spacing). Evenings before [today] are history and stay as they were.
+        val arranges = (today == null || !date.isBefore(today)) && !alreadyUsed && chosen == null && recorded == null && date !in log.eveningKinds
+        val heldForSerum = if (arranges) chosenAhead(log, tomorrow, used)?.takeIf { it.serum } else null
+        val heldForExfoliation = arranges && (chosenAhead(log, tomorrow, used)?.exfoliation == true || chosenAhead(log, date.plusDays(2), used)?.exfoliation == true)
         val exfoliant = when {
             alreadyUsed -> if (date in toner) Product.TONER else Product.GLYCOLIC
             chosenExfoliant != null -> if (chosenExfoliant == EveningKind.TONER) Product.TONER else Product.GLYCOLIC
@@ -341,6 +351,8 @@ fun planSkinCare(
                 }
             }
             recorded != null -> { exfoliate = false; whyNot = (if (date in log.eveningKinds) "You recorded " else "You chose ") + recorded.label.lowercase() + " for this evening" }
+            heldForSerum != null -> { exfoliate = false; whyNot = "Nothing active tonight — you chose ${heldForSerum.label.lowercase()} for tomorrow" }
+            heldForExfoliation -> { exfoliate = false; whyNot = "No glycolic tonight — you chose an exfoliating night just after it, and there has to be room between the two" }
             risk != null -> { exfoliate = false; whyNot = risk }
             sinceLast != null && sinceLast < SkinCareRules.MIN_DAYS_BETWEEN_GLYCOLIC -> {
                 exfoliate = false
@@ -372,6 +384,7 @@ fun planSkinCare(
         val kind = when {
             exfoliate -> if (exfoliant == Product.TONER) EveningKind.TONER else EveningKind.GLYCOLIC
             recorded != null -> recorded
+            heldForSerum != null -> EveningKind.REST
             yesterday in used || yesterday in serums -> EveningKind.REST
             else -> nextSerum(serums.filterKeys { it.isBefore(date) }.maxByOrNull { it.key }?.value, date)
         }
@@ -389,6 +402,7 @@ fun planSkinCare(
             why = when {
                 kind.exfoliation -> whyYes
                 recorded != null -> whyNot
+                heldForSerum != null -> "Rest night — you chose ${heldForSerum.label.lowercase()} for tomorrow, so nothing active tonight"
                 kind == EveningKind.REST ->
                     if (yesterday in used) "Rest night — you exfoliated last night, so nothing active tonight"
                     else "Rest night — a break after last night's serum, nothing active tonight"

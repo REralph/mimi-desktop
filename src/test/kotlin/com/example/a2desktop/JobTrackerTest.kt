@@ -6,11 +6,14 @@ import com.example.a2desktop.logic.EmailMessage
 import com.example.a2desktop.logic.FolderJob
 import com.example.a2desktop.logic.JobEvent
 import com.example.a2desktop.logic.JobRow
+import com.example.a2desktop.logic.JobStages
+import com.example.a2desktop.logic.stagesOf
 import com.example.a2desktop.logic.JobStatus
 import com.example.a2desktop.logic.appliedAt
 import com.example.a2desktop.logic.assignNumbers
 import com.example.a2desktop.logic.folderFamilies
 import com.example.a2desktop.logic.looksLikeBulkMail
+import com.example.a2desktop.logic.isOldUnsuccessful
 import com.example.a2desktop.logic.orderByApplied
 import com.example.a2desktop.logic.classifyEmail
 import com.example.a2desktop.logic.initialNumberOrder
@@ -364,6 +367,64 @@ class JobTrackerTest {
         assertNotNull(deriveJobs(folderJobs, events).firstOrNull { it.key == key })
     }
 
+    // ---- the stage boxes: the whole journey, not just where it ended ----
+
+    private fun stagesFor(vararg events: JobEvent, folder: FolderJob? = null, legacy: JobStatus? = null, marks: Map<JobStatus, Boolean> = emptyMap()) =
+        stagesOf(events.toList(), folder, legacy, marks)
+
+    @Test fun aJobThatReachedTheInterviewAndWentUnsuccessfulShowsAppliedInterviewAndUnsuccessfulOnly() {
+        val s = stagesFor(event(EmailKind.CONFIRMATION, 1), event(EmailKind.INTERVIEW, 2), event(EmailKind.REJECTION, 3))
+        assertEquals(JobStages(applied = true, interview = true, offer = false, accepted = false, unsuccessful = true), s)
+        assertEquals(JobStatus.REJECTED, s.status, "it ended unsuccessful")
+    }
+
+    @Test fun anOfferThatWasLaterWithdrawnShowsBothAndARejectionFollowedByNewsIsNotUnsuccessful() {
+        val withdrawn = stagesFor(event(EmailKind.INTERVIEW, 1), event(EmailKind.OFFER, 2), event(EmailKind.REJECTION, 3))
+        assertEquals(JobStages(applied = true, interview = true, offer = true, unsuccessful = true), withdrawn)
+        val revived = stagesFor(event(EmailKind.CONFIRMATION, 1), event(EmailKind.REJECTION, 2), event(EmailKind.INTERVIEW, 3))
+        assertEquals(JobStages(applied = true, interview = true), revived, "an interview after a rejection: the newest verdict wins, as it always did")
+        assertEquals(JobStatus.INTERVIEW, revived.status)
+    }
+
+    @Test fun theStagesFollowTheEmailsAndTheFolderOnlySpeaksWhenNoEmailDoes() {
+        assertEquals(JobStages(), stagesFor())
+        assertEquals(JobStages(applied = true), stagesFor(event(EmailKind.CONFIRMATION, 1)))
+        assertEquals(JobStages(applied = true), stagesFor(event(EmailKind.SENT_APPLICATION, 1)))
+        assertEquals(JobStages(applied = true, interview = true), stagesFor(folder = folder("X Job", JobStatus.INTERVIEW)), "a job filed under Interview Stage, with no email: Applied (it must have) and Interview")
+        assertEquals(JobStages(applied = true, unsuccessful = true), stagesFor(folder = folder("X Job", JobStatus.REJECTED)), "filed under Rejected: Applied and Unsuccessful")
+        assertEquals(JobStages(applied = true), stagesFor(event(EmailKind.CONFIRMATION, 1), folder = folder("X Job", JobStatus.REJECTED)), "an email that only acknowledges beats the folder's say-so, as before")
+    }
+
+    @Test fun anOldWholeStatusChoiceStillMeansThatStatusExactly() {
+        val rejectedByEmail = arrayOf(event(EmailKind.CONFIRMATION, 1), event(EmailKind.INTERVIEW, 2), event(EmailKind.REJECTION, 3))
+        assertEquals(JobStages(applied = true, interview = true), stagesFor(*rejectedByEmail, legacy = JobStatus.INTERVIEW), "set to Interview over a rejection: Interview, not Unsuccessful")
+        assertEquals(JobStages(applied = true), stagesFor(*rejectedByEmail, legacy = JobStatus.APPLIED), "set to Applied: just Applied, the interview is not claimed")
+        assertEquals(JobStages(applied = true, interview = true, unsuccessful = true), stagesFor(event(EmailKind.INTERVIEW, 2), legacy = JobStatus.REJECTED), "set to Unsuccessful keeps the journey the emails show")
+        assertEquals(JobStages(applied = true, offer = true, accepted = true), stagesFor(legacy = JobStatus.ACCEPTED), "Accepted: you applied, had the offer and took it")
+        assertEquals(JobStages(), stagesFor(*rejectedByEmail, legacy = JobStatus.NOT_SEEN), "'no email yet' set by hand: nothing lit")
+    }
+
+    @Test fun boxesYouLightOrDimByHandWinAndALaterStageLightsTheEarlierOnesUnlessYouDimmedThem() {
+        assertEquals(JobStages(applied = true, offer = true), stagesFor(event(EmailKind.CONFIRMATION, 1), marks = mapOf(JobStatus.OFFER to true)))
+        assertEquals(JobStages(applied = true, offer = true), stagesFor(marks = mapOf(JobStatus.OFFER to true)), "an offer means you applied")
+        assertEquals(JobStages(), stagesFor(event(EmailKind.CONFIRMATION, 1), marks = mapOf(JobStatus.APPLIED to false)), "dimmed by you although an email says it")
+        assertEquals(JobStages(interview = true), stagesFor(event(EmailKind.INTERVIEW, 1), marks = mapOf(JobStatus.APPLIED to false)), "and Applied stays dim when you dimmed it, even with a later stage lit")
+        assertEquals(JobStages(applied = true, accepted = true), stagesFor(marks = mapOf(JobStatus.ACCEPTED to true, JobStatus.OFFER to false)), "Accepted lights Offer unless you dimmed Offer")
+        assertEquals(JobStages(applied = true, interview = true), stagesFor(event(EmailKind.INTERVIEW, 1), event(EmailKind.REJECTION, 2), marks = mapOf(JobStatus.REJECTED to false)), "Unsuccessful dimmed by you: the journey so far")
+        assertEquals(JobStatus.ACCEPTED, JobStages(accepted = true, unsuccessful = true, offer = true).status, "Accepted beats Unsuccessful")
+        assertEquals(JobStatus.NOT_SEEN, JobStages().status)
+    }
+
+    @Test fun theRowCarriesTheStagesAndYourMarksCountEvenOnTheOtherFolderOfACombinedJob() {
+        val events = listOf(mail("1", "t1", "Survey <noreply@survey.example>", "Tell us about your meeting", 100, "Dear Sam, thank you for applying to join the British Army. Well done on progressing."))
+        val key = armyFolders[0].key // the short "Army" folder, not the one standing for the job
+        val rows = deriveJobs(armyFolders, events, marks = mapOf(key to mapOf(JobStatus.INTERVIEW to true)))
+        val army = rows.single { it.title.startsWith("IT & Communications") }
+        assertEquals(JobStages(applied = true, interview = true), army.stages)
+        assertEquals(JobStatus.INTERVIEW, army.status)
+        assertTrue(army.overridden, "a box you lit is your word")
+        assertTrue(!deriveJobs(armyFolders, events).single { it.title.startsWith("IT & Communications") }.overridden)
+    }
     // ---- Accepted: a job you got ----
 
     @Test fun noEmailEverMeansAcceptedOnlyYouCanSayYouTookTheJob() {
@@ -413,6 +474,64 @@ class JobTrackerTest {
         fun r(title: String, at: Long) = JobRow(title, title, null, null, null, JobStatus.NOT_SEEN, false, null, null, emptyList(), appliedMillis = at)
         val rows = listOf(r("Old", 1_000), r("Undated", 0), r("Newest", 9_000), r("B same day", 5_000), r("A same day", 5_000))
         assertEquals(listOf("Newest", "A same day", "B same day", "Old", "Undated"), orderByApplied(rows).map { it.title })
+    }
+
+    // ---- jobs that came to nothing over a month ago go right to the bottom ----
+
+    private val london = java.time.ZoneId.of("Europe/London")
+    private fun at(y: Int, m: Int, d: Int, hour: Int = 12) = java.time.ZonedDateTime.of(y, m, d, hour, 0, 0, 0, london).toInstant().toEpochMilli()
+    private val today = at(2026, 11, 18)
+    private fun job(title: String, status: JobStatus, applied: Long) =
+        JobRow(title, title, null, null, null, status, false, null, null, emptyList(), appliedMillis = applied)
+
+    @Test fun anUnsuccessfulJobAppliedForOverAMonthAgoIsOld() {
+        assertTrue(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2026, 10, 17)), today, london), "a month and a day ago")
+        assertTrue(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2026, 1, 5)), today, london), "months ago")
+        assertFalse(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2026, 10, 18)), today, london), "exactly a month ago to the minute is not OVER a month")
+        assertFalse(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2026, 10, 19)), today, london), "29 days")
+        assertFalse(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2026, 11, 1)), today, london), "recent")
+    }
+
+    @Test fun aMonthIsACalendarMonthNotThirtyDays() {
+        val dec31 = at(2026, 12, 31)
+        assertTrue(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2026, 11, 29)), dec31, london), "a month before 31 December is 30 November")
+        assertFalse(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2026, 11, 30)), dec31, london))
+        val mar31 = at(2027, 3, 31)
+        assertTrue(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2027, 2, 27)), mar31, london), "a month before 31 March is 28 February")
+        assertFalse(isOldUnsuccessful(job("a", JobStatus.REJECTED, at(2027, 2, 28)), mar31, london))
+    }
+
+    @Test fun onlyAnUnsuccessfulJobWithAKnownDateCanBeOld() {
+        val long = at(2026, 1, 5)
+        for (status in JobStatus.entries.filter { it != JobStatus.REJECTED }) assertFalse(isOldUnsuccessful(job("a", status, long), today, london), "$status is going somewhere or unknown: never old")
+        assertFalse(isOldUnsuccessful(job("a", JobStatus.REJECTED, 0), today, london), "no date: not known to be old")
+    }
+
+    @Test fun oldUnsuccessfulJobsAreRightAtTheBottomInTheOrderTheyWereAndSuccessfulOnesStayAbove() {
+        val rows = listOf(
+            job("Old rejected A", JobStatus.REJECTED, at(2026, 9, 1)),
+            job("Old accepted", JobStatus.ACCEPTED, at(2026, 8, 1)),
+            job("Newest applied", JobStatus.APPLIED, at(2026, 11, 10)),
+            job("Old offer", JobStatus.OFFER, at(2026, 9, 15)),
+            job("Recent rejected", JobStatus.REJECTED, at(2026, 11, 5)),
+            job("Old interview", JobStatus.INTERVIEW, at(2026, 9, 20)),
+            job("Old rejected B", JobStatus.REJECTED, at(2026, 10, 1)),
+            job("Undated rejected", JobStatus.REJECTED, 0),
+            job("Undated", JobStatus.NOT_SEEN, 0),
+        )
+        assertEquals(
+            listOf(
+                "Newest applied", "Recent rejected", "Old interview", "Old offer", "Old accepted", // everything else, newest application first (the successful ones too, however old)
+                "Undated", "Undated rejected", // no date: last of those, by name
+                "Old rejected B", "Old rejected A", // right at the bottom, newest first
+            ),
+            orderByApplied(rows, today, london).map { it.title },
+        )
+    }
+
+    @Test fun nothingMovesWhenNothingIsOldAndTheOrderIsStillNewestFirst() {
+        val rows = listOf(job("B", JobStatus.REJECTED, at(2026, 11, 2)), job("A", JobStatus.REJECTED, at(2026, 11, 9)), job("C", JobStatus.OFFER, at(2026, 10, 25)))
+        assertEquals(listOf("A", "B", "C"), orderByApplied(rows, today, london).map { it.title })
     }
 
     @Test fun aFoldersCreationDateIsReadAndOnlyTheFolderItselfIsLookedAt() {
@@ -491,10 +610,10 @@ class JobTrackerTest {
                 mail("1", "t1", "jobboard <no-reply@jobs.jobboard.example>", "Your application with hireful", 100, ack), // a job board's copy: names the employer only
                 mail("2", "t2", "Hireful <noreply@mail.hireful.example>", "update on your application from hireful", 300, "Unfortunately your application was unsuccessful."),
                 mail("3", "t3", "Hireful <jobs@hireful.example>", "You've successfully applied for the ICT Technician - Schools vacancy", 50, ack), // names the job, sent from hireful's own domain
-                mail("4", "t4", "jobboard <no-reply@jobs.jobboard.example>", "We've sent your application to Cerco", 200, ack), // a different employer
+                mail("4", "t4", "jobboard <no-reply@jobs.jobboard.example>", "We've sent your application to Brookfield", 200, ack), // a different employer
             ),
         )
-        assertEquals(listOf("Cerco", "ICT Technician - Schools"), rows.map { it.title }.sorted(), "the three about hireful are one job; Cerco is another: ${rows.map { it.title }}")
+        assertEquals(listOf("Brookfield", "ICT Technician - Schools"), rows.map { it.title }.sorted(), "the three about hireful are one job; Brookfield is another: ${rows.map { it.title }}")
         val hireful = rows.single { it.title == "ICT Technician - Schools" }
         assertEquals(3, hireful.events.size)
         assertEquals(JobStatus.REJECTED, hireful.status, "its newest news is the rejection")

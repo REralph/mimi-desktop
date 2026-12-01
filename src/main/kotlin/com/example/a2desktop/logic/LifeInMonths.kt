@@ -72,5 +72,26 @@ fun lifeMonthState(index: Int, progress: LifeProgress): LifeMonthState = when {
     else -> LifeMonthState.FUTURE
 }
 
+/** The four seasons the Life grid's background is coloured by (the UK's meteorological ones: whole calendar months). */
+enum class Season(val label: String) { WINTER("Winter"), SPRING("Spring"), SUMMER("Summer"), AUTUMN("Autumn") }
+
+/** The meteorological season of [date]: winter December–February, spring March–May, summer June–August, autumn September–November. */
+fun seasonOf(date: LocalDate): Season = when (date.monthValue) {
+    12, 1, 2 -> Season.WINTER
+    3, 4, 5 -> Season.SPRING
+    6, 7, 8 -> Season.SUMMER
+    else -> Season.AUTUMN
+}
+
+/**
+ * The season month [index] of the life belongs to. A life-month starts on the date of birth's day, so it straddles two calendar months
+ * (12 Mar – 11 Apr); it takes the season of its middle day, i.e. the calendar month most of it lies in.
+ */
+fun lifeMonthSeason(dateOfBirth: LocalDate, index: Int): Season {
+    val start = lifeMonthStart(dateOfBirth, index)
+    val middle = start.plusDays(ChronoUnit.DAYS.between(start, lifeMonthEnd(dateOfBirth, index)) / 2)
+    return seasonOf(middle)
+}
+
 fun lifeAgeText(years: Int, months: Int): String =
     "$years ${if (years == 1) "year" else "years"} and $months ${if (months == 1) "month" else "months"}"

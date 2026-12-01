@@ -108,6 +108,69 @@ class InteropTest {
         val result = LinkClient().fetch(LinkAddress("127.0.0.1", 1), phoneKey)
         assertTrue(result is LinkResult.Failed)
         assertTrue((result as LinkResult.Failed).message.contains("Couldn't reach"), result.message)
+        assertEquals(com.example.a2desktop.link.Unreachable.REFUSED, result.why, "the phone's address answered \"nothing is listening\"")
+    }
+
+    // ---- the phone says "I'm here" (2026-11-27) ----
+
+    private fun waitUntil(seconds: Int = 5, condition: () -> Boolean): Boolean {
+        val end = System.nanoTime() + seconds * 1_000_000_000L
+        while (System.nanoTime() < end) {
+            if (condition()) return true
+            Thread.sleep(25)
+        }
+        return condition()
+    }
+
+    @Test fun thePhonesRealHelloMakesTheDesktopSyncAtOnceAtTheAddressItCameFrom() {
+        val dir = Files.createTempDirectory("a2-interop-hello").toFile()
+        try {
+            // The desktop remembers an address where nothing answers any more (the router gave the phone a new one).
+            LinkStorage(dir).savePairing(com.example.a2desktop.link.StoredPairing("127.0.0.1:1", phoneKey))
+            val link = LinkController(DesktopStore(), LinkStorage(dir), LinkClient(), CoroutineScope(Job()), Dispatchers.Unconfined)
+            assertFalse(link.reachable)
+            val listener = com.example.a2desktop.link.HelloListener(keys = link::helloKeys, onHello = link::phoneAnnounced, port = 0)
+            try {
+                val helloPort = assertNotNull(listener.start())
+                // The phone's own announcer, with its real hello, sends to the PC (here: this machine, on the port the listener is on).
+                val sent = mutableListOf<String>()
+                val announcer = com.example.a2.link.LinkAnnouncer(
+                    pairingKey = { phoneKey }, serverPort = { port }, knownPcs = { listOf("192.168.1.15") },
+                    networks = { listOf(com.example.a2.link.PhoneSubnet("192.168.1.23", 24)) },
+                    send = { host, data -> sent += host; com.example.a2.link.sendHello("127.0.0.1", data, helloPort) },
+                )
+                assertEquals(2, announcer.announce(), "the known PC and the network's broadcast address")
+                assertEquals(listOf("192.168.1.15", "192.168.1.255"), sent)
+                assertTrue(waitUntil { link.reachable }, "the desktop followed the hello up: " + link.error)
+                assertEquals("127.0.0.1:$port", link.pairing?.address, "…at the address it came from, which it now remembers")
+                assertTrue(LinkStorage(dir).loadSnapshotJson()?.contains("Interop Phone") == true, "and its data is on screen and cached")
+            } finally {
+                listener.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun aHelloSignedWithAnotherKeyMakesTheDesktopDoNothing() {
+        val dir = Files.createTempDirectory("a2-interop-hello2").toFile()
+        try {
+            LinkStorage(dir).savePairing(com.example.a2desktop.link.StoredPairing("127.0.0.1:1", phoneKey))
+            val link = LinkController(DesktopStore(), LinkStorage(dir), LinkClient(), CoroutineScope(Job()), Dispatchers.Unconfined)
+            val listener = com.example.a2desktop.link.HelloListener(keys = link::helloKeys, onHello = link::phoneAnnounced, port = 0)
+            try {
+                val helloPort = assertNotNull(listener.start())
+                val stranger = PhoneCrypto.deriveKeys(PhoneCrypto.normalizePairingKey(PhoneCrypto.generatePairingKey())!!)
+                com.example.a2.link.sendHello("127.0.0.1", com.example.a2.link.LinkHello.encode(stranger, port, System.currentTimeMillis()), helloPort)
+                Thread.sleep(600)
+                assertFalse(link.reachable)
+                assertEquals("127.0.0.1:1", link.pairing?.address, "the pairing is not moved by somebody else's hello")
+            } finally {
+                listener.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test fun aDreamSavedOnTheDesktopReachesThePhonesRealServerAndComesBackAsThePhonesCopy() {
@@ -364,7 +427,7 @@ class InteropTest {
 
     @Test fun theProtocolFilesInBothProjectsDeclareTheSameThings() {
         fun code(path: String) = File(path).readLines().filter { it.isNotBlank() && !it.trimStart().startsWith("//") && !it.startsWith("package ") }
-        listOf("LinkProtocol.kt", "LinkCrypto.kt", "QrPairing.kt").forEach { name ->
+        listOf("LinkProtocol.kt", "LinkCrypto.kt", "QrPairing.kt", "LinkHello.kt").forEach { name ->
             assertEquals(
                 code("build/phone-link/com/example/a2/link/$name"),
                 code("src/main/kotlin/com/example/a2desktop/link/$name"),
@@ -374,7 +437,7 @@ class InteropTest {
         // The skin-care and supplements code is copied between the projects too: the same planners and record on both, with only the
         // package names different.
         fun same(line: String) = line.replace("com.example.a2desktop.logic", "com.example.a2.care").replace("com.example.a2desktop.link", "com.example.a2.link")
-        listOf("SkinCare.kt", "Supplements.kt", "WorkSchedule.kt", "CareState.kt").forEach { name ->
+        listOf("SkinCare.kt", "Supplements.kt", "WorkSchedule.kt", "CareState.kt", "CareDay.kt", "SkinNote.kt", "AddedSupplements.kt").forEach { name ->
             assertEquals(
                 code("build/phone-link/com/example/a2/care/$name"),
                 code("src/main/kotlin/com/example/a2desktop/logic/$name").map(::same),

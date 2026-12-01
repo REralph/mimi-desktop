@@ -35,6 +35,8 @@ data class Habit(
     val goalStartMode: GoalStartMode = GoalStartMode.LAST_RECORDED,
     val goalStartDateEpochDay: Long? = null,
     val goalCompletionDateEpochDay: Long? = null,
+    /** The short name the phone keeps beside the name (the copied prompt matches habits by it, as the phone's does). */
+    val nickname: String = "",
 ) {
     val color: Color get() = Color(colorArgb)
 }

@@ -16,6 +16,7 @@ import com.example.a2desktop.logic.orderByApplied
 import com.example.a2desktop.logic.sameMailbox
 import com.example.a2desktop.logic.scanJobFolders
 import com.example.a2desktop.logic.toJobEvent
+import com.example.a2desktop.link.CrashLog
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -81,7 +82,10 @@ internal data class JobAccountFile(
 @Serializable
 internal data class JobsFile(
     val accounts: List<JobAccountFile> = emptyList(),
+    /** A whole-status choice made before the stage boxes existed ("set to Interview"); still honoured exactly (see stagesOf). */
     val overrides: Map<String, JobStatus> = emptyMap(),
+    /** The stage boxes the person lit (true) or dimmed (false) by hand, per job key; these win over what the emails and folder say. */
+    val marks: Map<String, Map<JobStatus, Boolean>> = emptyMap(),
     val hidden: List<String> = emptyList(),
     /** Jobs the person deleted from Mimi's list for good (the bar's Delete): unlike [hidden] the "Show hidden" button does not bring these back. Folders on disk are never touched. */
     val deleted: List<String> = emptyList(),
@@ -182,7 +186,9 @@ class JobsStore(
             }
             val foldersChanged = found != folderJobs
             folderJobs = found
-            fresh.isNotEmpty() || foldersChanged || !computed
+            // A job that came to nothing and was applied for a month ago has just crossed into the bottom of the list (see [orderByApplied]) with no other news.
+            val aged = rows.isNotEmpty() && orderByApplied(rows, clock()).map { it.key } != rows.map { it.key }
+            fresh.isNotEmpty() || foldersChanged || !computed || aged
         }
         if (changed) recompute()
     }
@@ -205,16 +211,17 @@ class JobsStore(
     }
 
     /**
-     * Works the jobs out afresh and numbers them: one list, the job applied for most recently first (see [orderByApplied]), so a job's number is
-     * its place in that list and moves when an application newer than it comes in or one is deleted. (The numbers and letters older versions
+     * Works the jobs out afresh and numbers them: one list, the job applied for most recently first with the jobs that came to nothing over a month ago at
+     * the bottom (see [orderByApplied]), so a job's number is its place in that list and moves when an application newer than it comes in, one is deleted,
+     * or an unsuccessful job grows a month old. (The numbers and letters older versions
      * kept in the file are no longer used.)
      */
     private fun recompute() = synchronized(lock) {
         computed = true
         val events = data.accounts.flatMap { a -> a.events.map { AccountEvent(a.email, it) } }
-        val derived = deriveJobs(folderJobs, events, data.overrides, data.hidden.toSet() + data.deleted)
+        val derived = deriveJobs(folderJobs, events, data.overrides, data.hidden.toSet() + data.deleted, data.marks)
         val now = clock()
-        rows = orderByApplied(derived).mapIndexed { index, row ->
+        rows = orderByApplied(derived, now).mapIndexed { index, row ->
             row.copy(
                 label = (index + 1).toString(), order = index + 1,
                 isNew = row.folder != null && (data.noticed[row.key] ?: 0L).let { it > 0 && now - it < NEW_FOR_MILLIS },
@@ -412,6 +419,25 @@ class JobsStore(
         update { f -> f.copy(overrides = if (status == null) f.overrides - keys.toSet() else f.overrides + keys.associateWith { status }) }
     }
 
+    /** Flips one stage box of one job by hand: a lit box goes dim, a dim one lights. Your word; the emails and the folder are not touched. */
+    fun toggleStage(key: String, stage: JobStatus) {
+        val lit = rows.firstOrNull { it.key == key }?.stages?.has(stage) ?: return
+        update { f -> f.copy(marks = f.marks + (key to ((f.marks[key] ?: emptyMap()) + (stage to !lit)))) }
+    }
+
+    /** Lights (or dims, [on] false) one stage box of every job in [keys] by hand, in one save. */
+    fun setStageOfAll(keys: Collection<String>, stage: JobStatus, on: Boolean = true) {
+        if (keys.isEmpty() || stage == JobStatus.NOT_SEEN) return
+        update { f -> f.copy(marks = f.marks + keys.associateWith { k -> (f.marks[k] ?: emptyMap()) + (stage to on) }) }
+    }
+
+    /** Takes back everything you set by hand on these jobs — boxes and old whole-status choices — so the emails and the folder decide again. */
+    fun clearMarks(keys: Collection<String>) {
+        if (keys.isEmpty()) return
+        val gone = keys.toSet()
+        update { f -> f.copy(marks = f.marks - gone, overrides = f.overrides - gone) }
+    }
+
     fun hide(key: String) = hideAll(listOf(key))
 
     /** Hides every job in [keys] in one go (the "Show N hidden" button brings them back). */
@@ -430,7 +456,7 @@ class JobsStore(
     fun deleteAll(keys: Collection<String>) {
         if (keys.isEmpty()) return
         val gone = keys.toSet()
-        update { f -> f.copy(deleted = (f.deleted + gone).distinct(), hidden = f.hidden - gone, overrides = f.overrides - gone) }
+        update { f -> f.copy(deleted = (f.deleted + gone).distinct(), hidden = f.hidden - gone, overrides = f.overrides - gone, marks = f.marks - gone) }
     }
 
     // ---- keeping it ----
@@ -459,7 +485,7 @@ class JobsStore(
             val temp = File(f.parentFile, f.name + ".tmp")
             temp.writeText(json.encodeToString(data))
             Files.move(temp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
+        }.onFailure { CrashLog.record("Couldn't save the jobs list (jobs.json)", it) }
     }
 
     companion object {

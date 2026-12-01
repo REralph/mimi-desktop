@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import com.example.a2desktop.data.CalendarEmojiStore
 import com.example.a2desktop.link.EditResult
 import com.example.a2desktop.link.LinkController
+import com.example.a2desktop.link.LinkEventCreate
 import com.example.a2desktop.link.LinkTaskCreate
 import com.example.a2desktop.logic.DayPick
 import com.example.a2desktop.logic.Repeat
@@ -155,6 +156,57 @@ private fun AlreadyDoneRow(checked: Boolean, onChange: (Boolean) -> Unit) {
         Checkbox(checked = checked, onCheckedChange = onChange)
         Text("Already done — show it in full colour", style = MaterialTheme.typography.bodyMedium)
     }
+}
+
+/**
+ * "Add an event" on [date] (2026-12-01): a date (the day selected on the Calendar), an emoji and a name — a friend, an errand, sport, a massage, homework. It is sent to the phone as an all-day event and joins the To do
+ * list: shown dimly from about two and a half weeks before and at full strength from a week before. The emoji is kept on this PC only (see [CalendarEmojiStore]).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun AddEventDialog(date: LocalDate, today: LocalDate, link: LinkController, emojis: CalendarEmojiStore, frequent: List<String>, onClose: () -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var problem by remember { mutableStateOf<String?>(null) }
+    val pick = remember { EmojiPick() }
+    AlertDialog(
+        onDismissRequest = { if (!link.editing) onClose() },
+        title = { Text("Add an event") },
+        text = {
+            Column(modifier = Modifier.devRef("1.4.17.1", "Add event window", window = true).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("On ${date.format(dialogDateFmt)} — the day selected on the Calendar", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                EmojiField(
+                    chosen = pick.current(name, emojis),
+                    frequent = frequent.take(QUICK_EMOJIS),
+                    onChoose = { emoji -> pick.choose(emoji, name, emojis)?.let { name = it }; problem = null },
+                    title = name.trim().ifEmpty { null },
+                )
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it; problem = null },
+                    label = { Text("Event") }, singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                Text("It shows in the To do list dimly from about 2½ weeks before and at full strength from a week before.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                problem?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = name.isNotBlank() && !link.editing,
+                onClick = {
+                    problem = null
+                    link.addEvent(LinkEventCreate(name.trim(), date.toEpochDay(), -1, null)) { result ->
+                        when (result) {
+                            is EditResult.Done -> {
+                                pick.save(name.trim(), emojis)
+                                onClose()
+                            }
+                            is EditResult.Failed -> problem = result.message
+                        }
+                    }
+                },
+            ) { Text(if (link.editing) "Adding…" else "Add event") }
+        },
+        dismissButton = { TextButton(enabled = !link.editing, onClick = onClose) { Text("Cancel") } },
+    )
 }
 
 /**

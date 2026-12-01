@@ -89,7 +89,9 @@ class SkinMarksUiTest {
 
     private fun gridDiffersOutside(a: Bitmap, b: Bitmap, date: LocalDate): Int {
         var n = 0
-        for (x in gridLeft until 902) for (y in 180 until 836) { // the middle column: the cards with the ticks are to its left
+        // The middle column, stopping short of its right edge: the cards of the right-hand column glow into the last 30 px or so, and one of them (Vitality) gets a line shorter when tonight is ticked
+        // (its "what's needed" list loses "Skin care tonight"), which moves the cards under it and their glow — nothing of the grid itself. The cards with the ticks are to its left.
+        for (x in gridLeft until 870) for (y in 180 until 836) {
             val inside = x >= cellLeft(date) - 1 && x <= cellLeft(date) + cellWidth + 1 && y >= cellTop(date) - 1 && y <= cellTop(date) + cellHeight + 1
             if (!inside && a.getColor(x, y) != b.getColor(x, y)) n++
         }

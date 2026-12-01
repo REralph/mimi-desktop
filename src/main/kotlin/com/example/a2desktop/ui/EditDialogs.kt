@@ -483,7 +483,7 @@ internal fun RepeatItDialog(
         onDismissRequest = { if (!link.editing) onClose() },
         title = { Text("Make it repeat") },
         text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState()).devRef("1.4.12", "Make it repeat"), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState()).devRef("1.4.12", "Make it repeat", window = true), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("“$title” was done ${doneOn.format(longDayFmt)}.", style = MaterialTheme.typography.bodyMedium)
                 Text("Repeat", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {

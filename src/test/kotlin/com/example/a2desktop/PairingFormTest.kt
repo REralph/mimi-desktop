@@ -37,6 +37,9 @@ import kotlinx.serialization.json.Json
  */
 @OptIn(ExperimentalComposeUiApi::class)
 class PairingFormTest {
+    /** The top bar was slimmed from 64 dp to 46 dp on 2026-11-26: the page's coordinates below were measured with the old bar and are shifted by this (negative) amount. */
+    private val dy = com.example.a2desktop.ui.NAV_BAR_DP - 64f
+
     private val dummy = java.awt.Canvas()
     private val width = 1360
     private val height = 860
@@ -100,12 +103,12 @@ class PairingFormTest {
         try {
             var time = 0L
             scene.render(time)
-            time += 50_000_000; click(scene, 155f, 529f, time) // "Enter address and key instead" (the page shows the QR code first)
-            time += 50_000_000; click(scene, 318f, 588f, time) // the address box
+            time += 50_000_000; click(scene, 155f, 529f + dy, time) // "Enter address and key instead" (the page shows the QR code first)
+            time += 50_000_000; click(scene, 318f, 588f + dy, time) // the address box
             time = type(scene, addressInput, time + 50_000_000)
-            time += 50_000_000; click(scene, 318f, keyBoxY, time) // the key box
+            time += 50_000_000; click(scene, 318f, keyBoxY + dy, time) // the key box
             time = type(scene, keyInput, time + 50_000_000)
-            time += 50_000_000; click(scene, 128f, connectY, time) // Connect and sync
+            time += 50_000_000; click(scene, 128f, connectY + dy, time) // Connect and sync
         } finally {
             scene.close()
         }

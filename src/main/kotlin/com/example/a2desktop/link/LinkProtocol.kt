@@ -28,6 +28,19 @@ const val LINK_DEFAULT_PORT = 47321
  */
 const val LINK_FEATURE_CARE_STAMPS = "care.stamps"
 
+/**
+ * A feature a phone app announces in [LinkSnapshot.features]: it keeps the clove and the garlic as supplements of its own (see [LinkVitamins.began], the "vit.begin" command), so the desktop can hand over the ones
+ * it had added by hand. An older phone app drops the name of a supplement it doesn't know, so the desktop keeps them itself until a phone says so.
+ */
+const val LINK_FEATURE_BEGUN_SUPPLEMENTS = "supplements.begun"
+
+/**
+ * A feature a phone app announces in [LinkSnapshot.features] (2026-12-01): it keeps the supplements the user adds with the + button in the care record — the same list on the phone and the desktop (see [LinkVitamins.added],
+ * [LinkVitamins.addedTaken] and the "vit.addedSet", "vit.addedRemove" and "vit.addedTake" commands) — so the desktop can share its own list with it. A phone app that doesn't announce it knows none of that: the desktop then
+ * keeps its added supplements to itself, as it did before.
+ */
+const val LINK_FEATURE_ADDED_SUPPLEMENTS = "supplements.added"
+
 @Serializable
 data class LinkSnapshot(
     val protocol: Int = LINK_PROTOCOL_VERSION,
@@ -288,6 +301,26 @@ data class LinkSkinCare(
     val customProducts: List<LinkCustomProduct> = emptyList(),
 )
 
+/** One thing inside a supplement the user added: the ingredient the desktop knows it as (by name, null for something it has no limit for), what it is called, how much of it is taken a DAY in the ingredient's own unit, and the user's own words for an amount that isn't counted. */
+@Serializable
+data class LinkAddedContent(
+    val ingredient: String? = null,
+    val label: String,
+    val daily: Double,
+    val amountText: String = "",
+)
+
+/** A supplement the user added with the + button, on either app: its [id] (the desktop hands out "c1", "c2"…, the phone "p…"), what the card calls it, the time of day ([slots]: Slot names) of each of its one to three doses, the day it was added, the ready-made product it came from, and what is in it. */
+@Serializable
+data class LinkAddedSupplement(
+    val id: String,
+    val name: String,
+    val slots: List<String> = emptyList(),
+    val addedOn: Long,
+    val product: String? = null,
+    val contents: List<LinkAddedContent> = emptyList(),
+)
+
 /** The supplements record: the choices, the days ticking and tracking began, and [marks] (day -> Supplement name -> taken). */
 @Serializable
 data class LinkVitamins(
@@ -298,6 +331,12 @@ data class LinkVitamins(
     val trackedFrom: Long? = null,
     val tickFrom: Long? = null,
     val marks: Map<Long, Map<String, Boolean>> = emptyMap(),
+    /** The supplements that are on the card only from the day they were begun (the clove, the garlic): supplement name -> the day (epoch day) it began. One that isn't here hasn't been begun. */
+    val began: Map<String, Long> = emptyMap(),
+    /** The supplements the user added with the + button, in the order they were added (see [LINK_FEATURE_ADDED_SUPPLEMENTS]). */
+    val added: List<LinkAddedSupplement> = emptyList(),
+    /** Which doses of those were ticked as taken: day (epoch day) -> dose keys ("c3#0": the supplement's id, then which of its doses). */
+    val addedTaken: Map<Long, List<String>> = emptyMap(),
 )
 
 /** Both records together: what the phone holds, sent in the snapshot and in the answer to every [LinkCareRequest]. */
@@ -310,9 +349,10 @@ data class LinkCare(
 /**
  * One change to the record: [op] says which ("skin.setEvening", "skin.setMorning", "skin.setSkipped", "skin.start", "skin.setUsed",
  * "skin.setExfoliation", "skin.setChosen", "skin.addProduct", "skin.removeProduct", "vit.setMark", "vit.resetDay", "vit.zincEveryDay", "vit.magnesium",
- * "vit.softgelDays", "vit.organs", "vit.start"); the rest are its arguments. Every change SETS a state rather than flipping one, so a
+ * "vit.softgelDays", "vit.organs", "vit.start", "vit.begin", "vit.addedSet", "vit.addedRemove", "vit.addedTake"); the rest are its arguments. Every change SETS a state rather than flipping one, so a
  * request that arrives twice does no harm.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class LinkCareCommand(
     val op: String,
@@ -323,6 +363,8 @@ data class LinkCareCommand(
     val flag: Boolean? = null,
     val count: Int? = null,
     val supplement: String? = null,
+    /** For "vit.addedSet": the supplement the user added, whole — new, or with a changed time of day. Never sent unless it is set: an older phone app doesn't know the field (see [LINK_FEATURE_ADDED_SUPPLEMENTS]). */
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val added: LinkAddedSupplement? = null,
 )
 
 /** The desktop asks the phone to make [commands] in order and/or, once, to fold its own earlier record [mergeCare] into the phone's. */

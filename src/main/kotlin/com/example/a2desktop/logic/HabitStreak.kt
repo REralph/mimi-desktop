@@ -53,33 +53,3 @@ fun currentHabitStreakLength(streaks: List<HabitStreak>, habitsByDate: Map<Local
     val last = streaks.lastOrNull() ?: return 0
     return if (last.end == relevantDates.max()) last.lengthDays.toInt() else 0
 }
-
-/** Far enough back that a run which never stops (a test's "every day") still ends the walk. */
-private const val MAX_RUN_DAYS = 366 * 150
-
-/**
- * The days of [year] that END a run of consecutive days for which [inRun] is true — the run's last day — each with the
- * run's length in days, counting the days before the year too (a streak that began in December and ends in March shows
- * its whole length). A run that carries on past 31 December has no end in this year, so it is not listed.
- */
-fun runEndsInYear(year: Int, inRun: (LocalDate) -> Boolean): Map<LocalDate, Int> {
-    val first = LocalDate.of(year, 1, 1)
-    var length = 0
-    var before = first.minusDays(1)
-    while (length < MAX_RUN_DAYS && inRun(before)) {
-        length++
-        before = before.minusDays(1)
-    }
-    val ends = LinkedHashMap<LocalDate, Int>()
-    var day = first
-    while (day.year == year) {
-        if (inRun(day)) {
-            length++
-            if (!inRun(day.plusDays(1))) ends[day] = length
-        } else {
-            length = 0
-        }
-        day = day.plusDays(1)
-    }
-    return ends
-}

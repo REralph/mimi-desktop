@@ -82,6 +82,14 @@ class VitaminMarksUiTest {
         point.first >= cellLeft(date) - 1 && point.first <= cellLeft(date) + cellWidth + 1 &&
             point.second >= cellTop(date) - 1 && point.second <= cellTop(date) + cellHeight + 1
 
+    /**
+     * Where a day's points are in its cell (2026-11-30): "+85" with "-15" under it, at the right in the middle. A day that has a record — every day from when ticking began — carries them, and what is ticked changes them,
+     * so these tests, which look at the vitamin MARKS (at the lower left), leave that part of the cell out of what they compare.
+     */
+    private fun inPoints(point: Pair<Int, Int>, date: LocalDate): Boolean =
+        point.first >= cellLeft(date) + cellWidth - 56f && point.first <= cellLeft(date) + cellWidth + 1f &&
+            point.second >= cellTop(date) + cellHeight / 2f - 22f && point.second <= cellTop(date) + cellHeight / 2f + 22f
+
     @Test fun tickingAPlannedDayTurnsItsFadedMarkSolidAndNothingElseChanges() {
         val friday = LocalDate.of(2026, 10, 16)
         val planned = render()
@@ -114,7 +122,7 @@ class VitaminMarksUiTest {
         val untouched = render()
         val no = render { it.setZincSkipped(monday, true) }
         val diff = differences(untouched, no)
-        val inMonday = diff.filter { inCell(it, monday) }
+        val inMonday = diff.filter { inCell(it, monday) && !inPoints(it, monday) } // (not the day's points, which appear once ticking has begun)
         assertTrue(inMonday.size > 20, "the mark goes (${inMonday.size} pixels)")
         assertTrue(inMonday.all { (x, y) -> brightness(no.getColor(x, y)) <= brightness(untouched.getColor(x, y)) }, "going dimmer: the mark is removed")
         // A dose said no to isn't a dose, so the plan moves on from there: the days after it change, the days before it don't.
@@ -145,7 +153,8 @@ class VitaminMarksUiTest {
         val ticked = renderWith(VitaminStore(file()).also { it.setMark(day, com.example.a2desktop.logic.Supplement.AMINO_ACIDS, true) })
         fun sum(bitmap: Bitmap): Long {
             var total = 0L
-            for (x in cellLeft(day).toInt() until (cellLeft(day) + cellWidth).toInt()) for (y in cellTop(day).toInt() until (cellTop(day) + cellHeight).toInt()) total += brightness(bitmap.getColor(x, y))
+            // The left of the cell only, where the chips are: from when ticking began the day also carries its points, at the right, which would add to the sum what the missing chip takes off it.
+            for (x in cellLeft(day).toInt() until (cellLeft(day) + 31f).toInt()) for (y in cellTop(day).toInt() until (cellTop(day) + cellHeight).toInt()) total += brightness(bitmap.getColor(x, y))
             return total
         }
         assertTrue(sum(missed) < sum(before), "the AA chip is gone from $day: nobody ticked it (presumed ${sum(before)}, now ${sum(missed)})")

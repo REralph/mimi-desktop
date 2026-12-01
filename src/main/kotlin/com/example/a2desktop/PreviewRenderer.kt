@@ -86,6 +86,16 @@ fun main(args: Array<String>) {
         val ready = com.example.a2desktop.data.sampleJobsStore(connected = false, clientReady = true)
         render(File(outDir, "connect_ready.png"), 1360, 860) { A2Theme { A2App(store, link, Page.JOBS, jobs = ready, initialConnectOpen = true) } }
     }
+    // The Day off panel, up over the Calendar: counting down to the sample rota's next days off (dayoff_open.png), and before the phone has
+    // sent any work times (dayoff_nowork.png).
+    run {
+        val store = DesktopStore().also { it.loadSampleData() }
+        val link = LinkController(store, tempStorage(), SamplePhone("Preview phone"), CoroutineScope(Job()), Dispatchers.Unconfined)
+        render(File(outDir, "dayoff_open.png"), 1360, 860) { A2Theme { A2App(store, link, Page.CALENDAR, initialDayOffOpen = true) } }
+        val empty = DesktopStore()
+        val emptyLink = LinkController(empty, tempStorage(), SamplePhone("Preview phone"), CoroutineScope(Job()), Dispatchers.Unconfined)
+        render(File(outDir, "dayoff_nowork.png"), 1360, 860) { A2Theme { A2App(empty, emptyLink, Page.CALENDAR, initialDayOffOpen = true) } }
+    }
     println("Rendered previews to ${outDir.absolutePath}")
 }
 

@@ -314,7 +314,7 @@ class SupplementsTest {
     @Test fun theMorningHoldsTheNewFatSolubleOnesAndTheEveningTheFishOil() {
         val morning = Supplement.entries.filter { it.slot == Slot.MORNING }.toSet()
         assertEquals(setOf(Supplement.VITAMIN_D3, Supplement.VITAMIN_D3_4000, Supplement.VITAMIN_K2, Supplement.CREATINE, Supplement.BEEF_ORGANS), morning)
-        assertEquals(setOf(Supplement.MAGNESIUM_B6, Supplement.OMEGA_3, Supplement.L_THEANINE_LEMON_BALM), Supplement.entries.filter { it.slot == Slot.EVENING }.toSet())
+        assertEquals(setOf(Supplement.MAGNESIUM_B6, Supplement.OMEGA_3, Supplement.L_THEANINE_LEMON_BALM, Supplement.CLOVE, Supplement.GARLIC), Supplement.entries.filter { it.slot == Slot.EVENING }.toSet())
     }
 
     @Test fun theLTheanineWithLemonBalmIsAnEveryDayEveningOneThatAddsNothingToTheSafetyCheck() {

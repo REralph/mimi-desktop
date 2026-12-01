@@ -30,7 +30,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.text.font.FontWeight
@@ -40,7 +39,6 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.a2desktop.data.DesktopStore
-import com.example.a2desktop.logic.runEndsInYear
 import com.example.a2desktop.model.Habit
 import java.time.LocalDate
 import java.time.Month
@@ -55,12 +53,15 @@ private val hoverFmt = DateTimeFormatter.ofPattern("EEE d MMM yyyy")
 // The header row and the 31 date rows share the height equally, so every date (and the month names) always fits.
 private const val TOTAL_ROWS = 32
 
+/** The biggest a number gets on this page, in dp: a little over the phone's 11, since the desktop's window is bigger. */
+internal const val YEAR_NUMBER_MAX_DP = 13f
+
 /**
  * Month Overview — the phone's page 0.7 on the PC: the whole year as one table, a column for each month and a row for
- * each date (1–31). A day's square is filled with a band in the colour of every calendar-linked habit recorded that
- * day (side by side when there are several), exactly as the phone paints it; a date that does not exist in that month
- * (30 February …) stays empty. The last square of every run of streak days carries a number: how many days in a row
- * that run lasted (counting days of earlier years too), so each streak's length can be read straight off the table.
+ * each date (1–31). A day's square holds a neon band in the colour of every calendar-linked habit recorded that
+ * day (side by side when there are several), drawn by the one file the phone shares (YearNeon.kt); a date that does not exist in that month
+ * (30 February …) stays empty. The small numbers are exactly the phone's ([habitOverviewNumbers], worked out from this PC's copy of the phone's records): on the streak habit's last square of
+ * each run, how many days in a row that run lasted (counting days of earlier years too); on every other habit's square, how many days since that habit's previous time — a 1 is never printed.
  * The phone has no per-day taps here, but a mouse can hover: the date and its habits are then read out in the
  * header. [onBack] returns to the month grid; the year can be stepped with the arrows.
  */
@@ -76,14 +77,14 @@ fun YearOverview(
     // Written by the squares, read only by YearHeader: a hover must not redo the whole table.
     val hovered = remember { mutableStateOf<LocalDate?>(null) }
     val linked = store.habits.filter { it.linkedToCalendar }
-    // The blue squares: streak days. The last square of each run of them says how long the run was.
     val streak = store.streakHabit?.takeIf { it.linkedToCalendar }
-    val streaks = if (streak == null) emptyMap() else runEndsInYear(year) { streak.id in store.habitsOn(it) }
+    // The small numbers, the phone's way: the streak habit's run lengths and the other habits' days-since-previous. Re-worked whenever the records change.
+    val numbers by remember(store, year) { derivedStateOf { habitOverviewNumbers(store.recordedDatesPerHabit(), store.streakHabit?.id, year, store.today) } }
     Column(modifier = modifier.fillMaxSize().padding(24.dp)) {
         YearHeader(store, linked, year, hovered, onYearChange, onBack)
         Spacer(Modifier.height(14.dp))
         YearTable(
-            store, linked, year, hovered, streaks, numberInk = streak?.color?.let(::inkOn) ?: Color.Black,
+            store, linked, year, hovered, numbers,
             modifier = Modifier.weight(1f).fillMaxWidth().devRef("1.10", "Year table"),
         )
         Spacer(Modifier.height(12.dp))
@@ -104,9 +105,14 @@ fun YearOverview(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Text(
+                "The number in a square is how many days since that habit's previous time (none when it was the day before)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             if (streak != null) {
                 Text(
-                    "The number on a run's last ${streak.name} square is how many days in a row it lasted",
+                    "The number on a run's last ${streak.name} square is how many days in a row it lasted (none for a single day)",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -114,9 +120,6 @@ fun YearOverview(
         }
     }
 }
-
-/** Dark writing on a light colour and light writing on a dark one, so a number is readable on any habit's colour. */
-private fun inkOn(background: Color): Color = if (background.luminance() > 0.5f) Color(0xFF0B0B10) else Color.White
 
 @Composable
 private fun YearHeader(
@@ -151,8 +154,7 @@ private fun YearTable(
     linked: List<Habit>,
     year: Int,
     hovered: MutableState<LocalDate?>,
-    streaks: Map<LocalDate, Int>,
-    numberInk: Color,
+    numbers: Map<LocalDate, Map<Long, Int>>,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier = modifier.onPointerEvent(PointerEventType.Exit) { hovered.value = null }) {
@@ -178,7 +180,7 @@ private fun YearTable(
             }
             HorizontalLine()
             for (day in 1..31) {
-                YearRow(store, linked, year, day, fontSize, hovered, streaks, numberInk, modifier = Modifier.fillMaxWidth().weight(1f))
+                YearRow(store, linked, year, day, fontSize, hovered, numbers, modifier = Modifier.fillMaxWidth().weight(1f))
                 if (day < 31) HorizontalLine()
             }
         }
@@ -193,8 +195,7 @@ private fun YearRow(
     day: Int,
     fontSize: TextUnit,
     hovered: MutableState<LocalDate?>,
-    streaks: Map<LocalDate, Int>,
-    numberInk: Color,
+    numbers: Map<LocalDate, Map<Long, Int>>,
     modifier: Modifier = Modifier,
 ) {
     Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
@@ -210,25 +211,23 @@ private fun YearRow(
         Month.entries.forEachIndexed { index, month ->
             val date = runCatching { LocalDate.of(year, month, day) }.getOrNull()
             val ids = date?.let { store.habitsOn(it) }.orEmpty()
-            DaySquare(date, linked.filter { it.id in ids }, hovered, streaks[date], fontSize, numberInk, modifier = Modifier.weight(1f).fillMaxHeight())
+            val onDay = date?.let { numbers[it] }.orEmpty()
+            DaySquare(date, linked.filter { it.id in ids }.map { YearBand(it.color, onDay[it.id]) }, hovered, modifier = Modifier.weight(1f).fillMaxHeight())
             if (index < Month.entries.lastIndex) VerticalLine()
         }
     }
 }
 
 /**
- * One day's square: a band per habit recorded that day, side by side; nothing if none (or if the date doesn't exist).
- * [streakDays] is set on the last square of a run of streak days: the run's length, written across the middle of it.
+ * One day's square: a neon band per habit recorded that day, side by side, each with its small number if it has one (see [YearNeonSquare]); nothing if no habit was recorded (or the date doesn't exist). Pointing at it reads the day out in the
+ * header and outlines the square in white.
  */
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun DaySquare(
     date: LocalDate?,
-    habits: List<Habit>,
+    bands: List<YearBand>,
     hovered: MutableState<LocalDate?>,
-    streakDays: Int?,
-    fontSize: TextUnit,
-    numberInk: Color,
     modifier: Modifier = Modifier,
 ) {
     val isHovered by remember(date) { derivedStateOf { date != null && hovered.value == date } }
@@ -238,22 +237,7 @@ private fun DaySquare(
             .border(if (isHovered) 1.5.dp else 0.dp, if (isHovered) Color.White else Color.Transparent),
         contentAlignment = Alignment.Center,
     ) {
-        Row(modifier = Modifier.fillMaxSize()) {
-            habits.forEach { habit ->
-                Box(modifier = Modifier.weight(1f).fillMaxHeight().background(habit.color))
-            }
-        }
-        if (streakDays != null) {
-            Text(
-                text = streakDays.toString(),
-                color = numberInk,
-                fontWeight = FontWeight.Bold,
-                fontSize = fontSize,
-                lineHeight = fontSize,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
+        YearNeonSquare(bands, Modifier.fillMaxSize(), maxNumberDp = YEAR_NUMBER_MAX_DP)
     }
 }
 

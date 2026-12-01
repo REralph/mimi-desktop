@@ -32,7 +32,7 @@ class JobTitlesTest {
         assertEquals("Junior Data Engineer(Apprentice)", title("Application Outcome Junior Data Engineer(Apprentice)"))
         assertEquals("Trainee Field Service Engineer", title("Acme: Your application to our role of Trainee Field Service Engineer"))
         assertEquals("ICT Technician - Schools", title("You've successfully applied for the ICT Technician - Schools vacancy"))
-        assertEquals("IT Help desk support analyst", title("IT Help desk support analyst application at Arora Group Head Office"))
+        assertEquals("IT Help desk support analyst", title("IT Help desk support analyst application at Ashbury Group Head Office"))
         assertEquals("IT Technician", title("IT Technician – Unfortunately, you have not been successful this time"))
         assertEquals("Riverside Grand Hotel London Airport", title("First stage interview - Riverside Grand Hotel London Airport."))
     }
@@ -44,7 +44,7 @@ class JobTitlesTest {
     }
 
     @Test fun aSubjectThatIsAlreadyJustTheTitleIsLeftAlone() {
-        assertEquals("Deskside Support Technician - ABM UK", title("Deskside Support Technician - ABM UK"))
+        assertEquals("Deskside Support Technician - Kestrel UK", title("Deskside Support Technician - Kestrel UK"))
         assertEquals("IT Technician - Xavier Catholic Education Trust", title("IT Technician - Xavier Catholic Education Trust"))
         assertEquals("Application Support Analyst - Acme", title("Re: Application Support Analyst - Acme"), "a title that merely starts with 'Application' is a title")
     }
@@ -52,16 +52,16 @@ class JobTitlesTest {
     @Test fun aSubjectThatNamesNoJobGivesNoTitle() {
         listOf(
             "Application Update", "Thank You For Applying!", "Thank you for your application", "We've received your application",
-            "We've sent your application to Cerco", "update on your application from hireful", "Your Application at UK Mission Enterprise",
-            "Thanks for applying to ABM UK", "Re: Thank you for your application",
+            "We've sent your application to Brookfield", "update on your application from hireful", "Your Application at UK Harbour Enterprise",
+            "Thanks for applying to Kestrel UK", "Re: Thank you for your application",
         ).forEach { assertNull(title(it), it) }
     }
 
     @Test fun whenNoJobIsNamedTheEmployerIs() {
-        assertEquals("Cerco", employerOf("We've sent your application to Cerco", "Jobboard <no-reply@jobs.jobboard.co.uk>"))
-        assertEquals("ABM UK", employerOf("Thanks for applying to ABM UK", "Workable <x@workable.example>"))
+        assertEquals("Brookfield", employerOf("We've sent your application to Brookfield", "Jobboard <no-reply@jobs.jobboard.co.uk>"))
+        assertEquals("Kestrel UK", employerOf("Thanks for applying to Kestrel UK", "Workable <x@workable.example>"))
         assertEquals("hireful", employerOf("update on your application from hireful", "Hireful <x@hireful.example>"))
-        assertEquals("UK Mission Enterprise", employerOf("Your Application at UK Mission Enterprise", "Workday <x@workday.example>"))
+        assertEquals("UK Harbour Enterprise", employerOf("Your Application at UK Harbour Enterprise", "Workday <x@workday.example>"))
         assertEquals("swipejobs", employerOf("Thank You For Your Application", "swipejobs <jobs@swipejobs.example>"), "no employer in the subject: the sender's name")
         assertNull(employerOf("First stage interview", "\"Walker, Jamie\" <jamie.walker@hotel.example>"), "a person writing to you is not an employer")
         assertNull(employerOf("Hello", "noreply@somewhere.example"))
@@ -73,7 +73,7 @@ class JobTitlesTest {
     @Test fun aJobFoundInEmailIsNamedByItsTitleNeverTheSenderOrTheBoilerplate() {
         assertEquals("Ward Clerk - AMU", jobNameOf(listOf(ev("Application for job 200-NN-7662939-A&C-B Ward Clerk - AMU", "Trac <noreply@trac.example>"), ev("Application for vacancy 200-NN-7662939-A&C-B - Ward Clerk - AMU", "Trac <noreply@recruit.trac.example>", at = 2))))
         assertEquals("IT Support Engineer", jobNameOf(listOf(ev("Your job application for 'IT Support Engineer'", "reed.co.uk <no-reply@jobs.reed.example>"))), "no 'Reed.co.uk —' in front and nothing about 'your job application'")
-        assertEquals("Cerco", jobNameOf(listOf(ev("We've sent your application to Cerco", "reed.co.uk <no-reply@jobs.reed.example>"))), "no title anywhere: the employer")
+        assertEquals("Brookfield", jobNameOf(listOf(ev("We've sent your application to Brookfield", "reed.co.uk <no-reply@jobs.reed.example>"))), "no title anywhere: the employer")
         assertEquals("swipejobs", jobNameOf(listOf(ev("Thank You For Your Application", "swipejobs <jobs@swipejobs.example>"))), "no employer either: the sender")
         assertEquals("Application", jobNameOf(listOf(ev("Thank you for your application", "<>"))), "nothing to go on at all: a plain 'Application', never boilerplate or blank")
     }
@@ -88,7 +88,7 @@ class JobTitlesTest {
         assertNull(com.example.a2desktop.logic.employerNamedIn("Thank You For Your Application"), "the subject names no employer")
         assertEquals("swipejobs", employerOf("Thank You For Your Application", "swipejobs <jobs@swipejobs.example>"), "but the sender's name is the fallback for naming")
         assertEquals("hireful", com.example.a2desktop.logic.employerKeyOf("Hireful"))
-        assertEquals(com.example.a2desktop.logic.employerKeyOf("UK Mission Enterprise"), com.example.a2desktop.logic.employerKeyOf("uk-mission  enterprise"))
+        assertEquals(com.example.a2desktop.logic.employerKeyOf("UK Harbour Enterprise"), com.example.a2desktop.logic.employerKeyOf("uk-harbour  enterprise"))
     }
 
     @Test fun whenEmailsDisagreeTheTitleMostOfThemSayWinsAndTheMoreSpecificOneBreaksATie() {

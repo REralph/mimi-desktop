@@ -54,7 +54,7 @@ private fun stripBoilerSegments(text: String): String {
 
 /**
  * The job title an email [subject] names, or null if it names none ("Application Update", "Thank You For Applying!", "We've sent your application to
- * Cerco" — which names an employer, not a job). The reference code of the job and the boilerplate around the title are dropped.
+ * Brookfield" — which names an employer, not a job). The reference code of the job and the boilerplate around the title are dropped.
  */
 fun jobTitleOf(subject: String): String? {
     var s = replyPrefix.replace(subject.trim(), "")
@@ -67,7 +67,7 @@ fun jobTitleOf(subject: String): String? {
     val quoted = Regex("""application\s+(?:for|to|with)\s+(?:the\s+)?(?:job\s+)?['"](.+?)['"]""", IC).find(s)?.groupValues?.get(1)
     val roleOf = Regex("""\brole of\s+(.+)$""", IC).find(s)?.groupValues?.get(1)
     val appliedFor = Regex("""\bapplied for\s+(?:the\s+)?(.+?)\s+(?:vacancy|role|position|post|job)\b""", IC).find(s)?.groupValues?.get(1)
-    // "IT Help desk analyst application at Arora": a title, then the word application. But "We've sent your application to Cerco" is not one.
+    // "IT Help desk analyst application at Ashbury": a title, then the word application. But "We've sent your application to Brookfield" is not one.
     val titleThenAt = Regex("""^(.+?)\s+application\s+(?:at|with|to)\s+.+$""", IC).find(s)?.groupValues?.get(1)
         ?.takeUnless { Regex("""\b(?:we|we've|you|you've|your|our|my|sent|received|have|has|thank|thanks|for|the)\b""", IC).containsMatchIn(it) }
     val forTitle = Regex("""^(?:your\s+)?(?:job\s+)?application\s+(?:for|to)\s+(?:the\s+)?(?:job|vacancy|role|position|post)?\s*[-–:]?\s*(.+)$""", IC).find(s)?.groupValues?.get(1)
@@ -79,7 +79,7 @@ fun jobTitleOf(subject: String): String? {
     return title.take(110)
 }
 
-/** The employer a SUBJECT itself names: "We've sent your application to Cerco", "Thanks for applying to ABM UK", "Your Application at X", "update on your application from Y". */
+/** The employer a SUBJECT itself names: "We've sent your application to Brookfield", "Thanks for applying to Kestrel UK", "Your Application at X", "update on your application from Y". */
 fun employerNamedIn(subject: String): String? {
     val s = tidyTitle(replyPrefix.replace(subject.trim(), "")).let { Regex("""\s+""").replace(it, " ") }
     val named = Regex("""\b(?:application|applying|applied)\s+(?:to|at|with)\s+(?!our\b|the\b|this\b|your\b)(.+)$""", IC).find(s)?.groupValues?.get(1)

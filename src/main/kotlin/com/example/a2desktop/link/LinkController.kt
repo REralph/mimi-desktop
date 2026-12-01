@@ -4,6 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.a2desktop.data.DesktopStore
+import com.example.a2desktop.diag.AppLog
 import java.net.InetAddress
 import java.time.LocalDate
 import java.util.UUID
@@ -12,6 +13,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -53,6 +55,8 @@ class LinkController(
     private val finder: PhoneFinder? = null,
     private val clock: () -> Long = System::currentTimeMillis,
     private val vpnCheck: () -> Boolean = { false },
+    /** A number from 0 to 1 that spreads the pauses between looks a little (a fixed one in the tests). */
+    private val random: () -> Double = Math::random,
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -61,6 +65,9 @@ class LinkController(
     var syncing by mutableStateOf(false)
         private set
     @Volatile private var inFlight = false
+
+    /** Writes down, in the activity log, when the phone starts and stops answering and why — not every attempt. */
+    private val journal = com.example.a2desktop.diag.SyncJournal()
     /** The last failure, in plain English; null when the last attempt worked (or none has run). */
     var error by mutableStateOf<String?>(null)
         private set
@@ -72,6 +79,22 @@ class LinkController(
     /** True when the phone could not be reached and a VPN is running on this PC — a VPN can stop it reaching the home network. */
     var vpnHint by mutableStateOf(false)
         private set
+    /** Why the phone could not be reached, when the last failed attempt said (see [Unreachable]); null while it answers or when it isn't known. */
+    var whyUnreachable by mutableStateOf<Unreachable?>(null)
+        private set
+
+    // ---- When to look (see LinkSchedule) ----
+    /** How many looks in a row found the phone not answering (0 = the last one worked): the longer it stays away, the slower the looks. */
+    @Volatile private var failures = 0
+    /** How many times the whole network has been searched for the phone since it last answered, and when the last search began. */
+    @Volatile private var searches = 0
+    @Volatile private var lastSearchMillis = 0L
+    @Volatile private var lastNudgeMillis = 0L
+    private val nudges = Channel<Unit>(Channel.CONFLATED)
+    // A hello that came while a look was in progress: looked into as soon as that one is over.
+    @Volatile private var pendingAnnounce: LinkAddress? = null
+    @Volatile private var lastHello: Pair<LinkAddress, Long>? = null
+    private var helloKeysCache: Pair<String, LinkCrypto.Keys>? = null
     var lastSyncedMillis by mutableStateOf<Long?>(null)
         private set
     /** True while a habit, event or task change is being sent to the phone (the controls wait for it). */
@@ -153,19 +176,80 @@ class LinkController(
     }
 
     /** The automatic refresh: the same sync, but without the "Syncing…" flicker in the status bar and
-     * buttons — it runs every few seconds while the phone isn't answering, until it does. */
+     * buttons — it runs on its own schedule (see [nextLookDelayMillis]) while the phone is away, until it answers. */
     fun refreshQuietly() {
         val saved = pairing ?: return
         val address = LinkAddress.parse(saved.address) ?: return
         startSync(listOf(address), saved.pairingKey, isNewPairing = false, quiet = true)
     }
 
-    private fun startSync(addresses: List<LinkAddress>, key: String, isNewPairing: Boolean, quiet: Boolean = false) {
+    /** The pause before the next quiet look at the phone (see [LinkSchedule]): 15 seconds while it answers, quick at first when it doesn't, then slower the longer it stays away. */
+    fun nextLookDelayMillis(): Long = LinkSchedule.nextLookDelayMillis(failures, random())
+
+    /** Waits until something asks for a look right now (see [nudge]); the screen's refresh loop waits on this for [nextLookDelayMillis] at most. */
+    suspend fun waitForNudge() = nudges.receive()
+
+    /** Suspends until the look in progress (if any) is over, so the pause that follows is worked out from how it went rather than from how the look before it went. */
+    suspend fun awaitLook() {
+        while (inFlight) delay(50)
+    }
+
+    /**
+     * Something says the phone may be reachable NOW — the window came to the front, the PC's network changed, the PC woke up: the next look happens at once, the
+     * looks start quick again, and the whole network may be searched afresh. Asks that come within two seconds of each other count as one.
+     */
+    fun nudge(why: String) {
+        val now = clock()
+        if (now - lastNudgeMillis < NUDGE_MIN_GAP_MILLIS) return
+        lastNudgeMillis = now
+        failures = 0
+        searches = 0
+        AppLog.info("link", "look now", "why" to why)
+        nudges.trySend(Unit)
+    }
+
+    /** The keys the phone's hello is signed with (see [HelloListener]): from the saved pairing key; null while there is no pairing. Worked out once per pairing. */
+    fun helloKeys(): LinkCrypto.Keys? {
+        val saved = pairing?.pairingKey ?: return null
+        helloKeysCache?.takeIf { it.first == saved }?.let { return it.second }
+        val keys = LinkCrypto.normalizePairingKey(saved)?.let(LinkCrypto::deriveKeys) ?: return null
+        helloKeysCache = saved to keys
+        return keys
+    }
+
+    /**
+     * The phone says it is here, at [host]:[port] (see [HelloListener]; the message was signed with the pairing key, so it is the phone): ask it for its
+     * data now, at that address. A hello that cannot be followed up (the phone has gone again) changes nothing on screen, and nothing is searched for.
+     * Two hellos from the same address within a few seconds count as one.
+     */
+    fun phoneAnnounced(host: String, port: Int) {
+        val saved = pairing ?: return
+        val address = LinkAddress.parse("$host:$port") ?: return
+        val now = clock()
+        val before = lastHello
+        if (before != null && before.first == address && now - before.second < HELLO_MIN_GAP_MILLIS) return
+        lastHello = address to now
+        AppLog.info("link", "hello from the phone", "same_address" to (saved.address == address.toString()))
+        startSync(listOf(address), saved.pairingKey, isNewPairing = false, quiet = true, announced = true)
+    }
+
+    /** True if the whole network may be searched for the phone now: a search that was asked for ([forced]) always may, otherwise they come further and further apart (see [LinkSchedule.searchGapMillis]). */
+    private fun searchAllowed(forced: Boolean): Boolean {
+        val now = clock()
+        if (!forced && now - lastSearchMillis < LinkSchedule.searchGapMillis(searches)) return false
+        lastSearchMillis = now
+        searches++
+        return true
+    }
+
+    private fun startSync(addresses: List<LinkAddress>, key: String, isNewPairing: Boolean, quiet: Boolean = false, announced: Boolean = false) {
         if (inFlight) {
             // Someone asked for a sync while another is running: show it as working, and go again as
             // soon as the running one finishes — the running one may have read the phone before the
-            // change that made them ask.
-            if (!quiet) {
+            // change that made them ask. (A hello is followed up once the running one is over.)
+            if (announced) {
+                pendingAnnounce = addresses.first()
+            } else if (!quiet) {
                 syncing = true
                 pendingResync = true
             }
@@ -174,6 +258,7 @@ class LinkController(
         inFlight = true
         if (!quiet) syncing = true
         scope.launch(workContext) {
+            val startedNanos = System.nanoTime()
             // Whatever goes wrong — network, a damaged reply, a full disk — the outcome is a message
             // on screen and a working "Sync now" button, never a stuck or dead app.
             try {
@@ -185,8 +270,10 @@ class LinkController(
                         is LinkResult.Failed -> if (failure == null) failure = result // keep the first address's reason
                     }
                 }
-                // Not answering where it was: the phone's address may have changed — look for it on this network.
-                if (success == null && !isNewPairing && failure?.unreachable == true) success = findAgain(addresses, key)
+                // Not answering where it was: the phone's address may have changed — look for it on this network. (Not for a hello: that came from the phone itself, so the
+                // address is right; and not every time: the whole network is only searched at the start, when asked, and then ever more rarely — see searchAllowed.)
+                // Nor while this PC itself is blocking the home network (a VPN): every address would be refused here, so the search could only find nothing.
+                if (success == null && !isNewPairing && !announced && failure?.unreachable == true && failure.why != Unreachable.BLOCKED && searchAllowed(forced = !quiet)) success = findAgain(addresses, key)
                 if (success != null) {
                     var (address, result) = success
                     // Whatever was changed here while the phone was out of reach goes to it first, so the snapshot taken next has it all.
@@ -196,25 +283,44 @@ class LinkController(
                     acceptSnapshot(address, key, result, savePairing = isNewPairing || pairing?.address != address.toString())
                     lastFailureUnreachable = false
                     vpnHint = false
+                    whyUnreachable = null
                     reachable = true
                     error = null
-                } else {
+                    failures = 0
+                    searches = 0
+                    journal.succeeded((System.nanoTime() - startedNanos) / 1_000_000, outbox.changes.size)
+                } else if (!announced) {
                     reachable = false
+                    failures++
                     lastFailureUnreachable = failure?.unreachable == true
+                    whyUnreachable = failure?.takeIf { it.unreachable }?.why
                     vpnHint = lastFailureUnreachable && runCatching(vpnCheck).getOrDefault(false)
                     error = (failure?.message ?: "Couldn't reach the phone.") +
                         if (addresses.size > 1) " (Tried ${addresses.joinToString { it.toString() }}.)" else ""
+                    journal.failed(
+                        (failure?.message ?: "couldn't reach the phone") + (whyUnreachable?.let { " [${it.note}]" } ?: "") + if (vpnHint) " (a VPN is running on this PC)" else "",
+                        outbox.changes.size,
+                    )
+                } else {
+                    // The phone said it was here but did not answer: nothing about the screen or the schedule changes.
+                    AppLog.info("link", "hello not followed up", "why" to (failure?.why?.note ?: "no answer"))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 CrashLog.record("Sync failed unexpectedly", e)
+                journal.failed("unexpected error: ${e::class.simpleName}", outbox.changes.size)
                 reachable = false
+                failures++
                 error = "Something went wrong reading the phone's data (${e.message ?: e::class.simpleName}). Try again."
             } finally {
                 syncing = false
                 inFlight = false
-                if (pendingResync) {
+                val hello = pendingAnnounce
+                pendingAnnounce = null
+                if (hello != null) {
+                    pairing?.let { startSync(listOf(hello), it.pairingKey, isNewPairing = false, quiet = true, announced = true) }
+                } else if (pendingResync) {
                     pendingResync = false
                     refreshQuietly()
                 }
@@ -322,6 +428,9 @@ class LinkController(
             acceptSnapshot(phone.address, session.key, result, savePairing = true)
             lastFailureUnreachable = false
             vpnHint = false
+            whyUnreachable = null
+            failures = 0
+            searches = 0
             reachable = true
             error = null
             qrSession = null
@@ -561,6 +670,10 @@ class LinkController(
         reachable = false
         error = null
         vpnHint = false
+        whyUnreachable = null
+        failures = 0
+        searches = 0
+        helloKeysCache = null
         lastSyncedMillis = null
         store.clear()
     }
@@ -569,5 +682,11 @@ class LinkController(
         /** What the reply to a change says when it was kept for later rather than made on the phone. */
         const val KEPT_MESSAGE = "Saved here — it will reach the phone when it can be reached."
         const val QR_SEARCH_EVERY_MILLIS = 2_500L
+
+        /** Asks for a look "right now" that come closer together than this are one. */
+        const val NUDGE_MIN_GAP_MILLIS = 2_000L
+
+        /** Two hellos from the same address closer together than this are one. */
+        const val HELLO_MIN_GAP_MILLIS = 3_000L
     }
 }

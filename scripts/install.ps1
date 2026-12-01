@@ -47,6 +47,8 @@ if ($running) {
     Write-Host "Closing the running $appName to update it..."
     $running | Stop-Process -Force
     Start-Sleep -Seconds 2
+    # Closing it here on purpose isn't a crash: take away the "still running" marker so the activity log doesn't report one at the next start.
+    Remove-Item (Join-Path $env:APPDATA 'a2-desktop\running.marker') -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "Installing to $installDir ..."

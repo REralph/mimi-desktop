@@ -31,10 +31,59 @@ data class LinkAddress(val host: String, val port: Int) {
     }
 }
 
+/** Why the phone could not be reached over the network, as far as the way the attempt failed says (it decides what the Phone page suggests, and is written in the activity log). */
+enum class Unreachable(val note: String, val hint: String) {
+    /** Nothing answered at all: the phone is asleep or off this Wi-Fi, or something is dropping the packets. */
+    SILENT(
+        "timed out",
+        "The phone isn't answering — it is probably asleep or off this Wi-Fi. It tells this PC when it wakes up (and checks in about every 15 minutes), and this PC keeps looking. Opening Mimi on the phone connects it at once.",
+    ),
+
+    /** The phone's address answered "nothing is listening there": the phone is awake, but Mimi's link on it isn't running. */
+    REFUSED(
+        "refused",
+        "The phone is on the network, but Mimi's link isn't running on it. Open Mimi on the phone — or switch on “Keep it on” on its Desktop link page — and this PC connects by itself.",
+    ),
+
+    /** This PC has no way to that address (the wrong network, no cable). */
+    NO_ROUTE("no route", "This PC can't reach the phone's network from here. Check that it is on the same network as the phone."),
+
+    /**
+     * Windows refused the connection itself, at once, before anything was sent ("Permission denied"): something on THIS PC — a VPN's kill switch, a firewall —
+     * is blocking the home network. (Seen with Proton VPN connected: even the router can't be reached.)
+     */
+    BLOCKED(
+        "blocked on this PC",
+        "Something on this PC is stopping the connection before it even leaves — a VPN (it blocks the home network unless it allows LAN connections) or a firewall. Turn that off, or allow the home network through it, and this PC connects by itself.",
+    ),
+
+    /** Some other network error. */
+    OTHER("network error", ""),
+}
+
+/**
+ * Which kind of "not reachable" a failed connection is, from the error and everything that caused it (Java wraps the real reason: a refused connection arrives as a
+ * `ConnectException` with no words, a blocked one as `ConnectException: Permission denied: getsockopt`, a silent one as `HttpConnectTimeoutException`).
+ */
+internal fun unreachableWhy(error: Throwable): Unreachable {
+    val chain = generateSequence(error) { it.cause?.takeIf { next -> next !== it } }.take(8).toList()
+    val text = chain.joinToString(" | ") { it.message.orEmpty().lowercase() }
+    return when {
+        "permission denied" in text || "access is denied" in text || "access permissions" in text -> Unreachable.BLOCKED
+        chain.any { it is java.net.http.HttpTimeoutException || it is java.net.SocketTimeoutException } || "timed out" in text -> Unreachable.SILENT
+        chain.any { it is java.net.NoRouteToHostException } || "no route" in text || "unreachable" in text -> Unreachable.NO_ROUTE
+        chain.any { it is java.net.ConnectException } -> Unreachable.REFUSED
+        else -> Unreachable.OTHER
+    }
+}
+
 sealed interface LinkResult {
     class Ok(val snapshot: LinkSnapshot, val rawJson: String) : LinkResult
-    /** [unreachable] is true when the phone could not be reached over the network at all (rather than answering "no"). */
-    class Failed(val message: String, val unreachable: Boolean = false) : LinkResult
+    /**
+     * [unreachable] is true when the phone could not be reached over the network at all (rather than answering "no"); [why] says what kind of "not reachable"
+     * it looked like, when that is known.
+     */
+    class Failed(val message: String, val unreachable: Boolean = false, val why: Unreachable? = null) : LinkResult
 }
 
 sealed interface DreamSaveResult {
@@ -77,7 +126,9 @@ fun interface SnapshotSource {
  * call it off the UI thread. Every failure comes back as a plain-English [LinkResult.Failed].
  */
 class LinkClient(private val clock: () -> Long = System::currentTimeMillis) : SnapshotSource, DreamWriter, EditWriter {
-    private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(4)).build()
+    // A phone on the home Wi-Fi accepts a connection within a fraction of a second even when it has to wake its radio first, so two seconds is generous: waiting longer only
+    // makes every look at a phone that is away take longer (it used to be four).
+    private val http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2)).build()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     /** How a failed POST is worded: what didn't happen, what to do next, and the two special cases. */
@@ -189,7 +240,7 @@ class LinkClient(private val clock: () -> Long = System::currentTimeMillis) : Sn
         val time = clock()
         val nonce = LinkCrypto.newNonce()
         val request = HttpRequest.newBuilder(URI("http://$address$path"))
-            .timeout(Duration.ofSeconds(20))
+            .timeout(Duration.ofSeconds(10)) // building the snapshot takes the phone well under a second; a phone that has taken the connection and then goes silent isn't worth 20
             .header("X-A2-Time", time.toString())
             .header("X-A2-Nonce", nonce)
             .header("X-A2-Auth", LinkCrypto.sign(keys, "GET", path, time, nonce))
@@ -215,8 +266,8 @@ class LinkClient(private val clock: () -> Long = System::currentTimeMillis) : Sn
                 429 -> LinkResult.Failed("The phone is pausing requests after several wrong attempts. Wait a minute and try again.")
                 else -> LinkResult.Failed("Unexpected reply from the phone (HTTP ${response.statusCode()}).")
             }
-        } catch (_: IOException) {
-            LinkResult.Failed("Couldn't reach the phone at $address.", unreachable = true)
+        } catch (e: IOException) {
+            LinkResult.Failed("Couldn't reach the phone at $address.", unreachable = true, why = unreachableWhy(e))
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             LinkResult.Failed("Sync was interrupted.")

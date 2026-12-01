@@ -1,31 +1,19 @@
 package com.example.a2desktop
 
-import androidx.compose.ui.ExperimentalComposeUiApi
-import androidx.compose.ui.ImageComposeScene
-import androidx.compose.ui.unit.Density
-import com.example.a2desktop.data.DesktopStore
-import com.example.a2desktop.link.LinkController
-import com.example.a2desktop.link.LinkResult
-import com.example.a2desktop.link.LinkStorage
+import androidx.compose.ui.graphics.Color
+import com.example.a2desktop.logic.LIFE_MONTHS
 import com.example.a2desktop.logic.fiveYearMarkPassed
 import com.example.a2desktop.logic.fiveYearMarksPassed
 import com.example.a2desktop.logic.isFiveYearMark
+import com.example.a2desktop.logic.lifeMonthSeason
 import com.example.a2desktop.logic.lifeProgress
-import com.example.a2desktop.theme.A2Theme
-import com.example.a2desktop.ui.A2App
-import com.example.a2desktop.ui.Page
-import java.nio.file.Files
+import com.example.a2desktop.ui.drawLifeBlock
 import java.time.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import org.jetbrains.skia.EncodedImageFormat
 
 /** The green five-year marks (age 5, 10 ... 75) on the desktop's Life page, same as the phone's page 0.21. */
-@OptIn(ExperimentalComposeUiApi::class)
 class LifeMarksTest {
     private fun d(y: Int, m: Int, day: Int) = LocalDate.of(y, m, day)
 
@@ -44,7 +32,7 @@ class LifeMarksTest {
         assertEquals(6, fiveYearMarksPassed(lifeProgress(dob, d(2028, 3, 12)))) // the 30th birthday itself
     }
 
-    @Test fun theCountMatchesTheFilledCirclesAtTheEdges() {
+    @Test fun theCountMatchesTheCompletedSquaresAtTheEdges() {
         val dob = d(2000, 1, 1)
         assertEquals(0, fiveYearMarksPassed(lifeProgress(dob, d(2000, 1, 1))))
         assertEquals(0, fiveYearMarksPassed(lifeProgress(dob, d(2004, 12, 31))))
@@ -53,44 +41,41 @@ class LifeMarksTest {
         assertEquals(15, fiveYearMarksPassed(lifeProgress(dob, d(2090, 6, 1)))) // over 80: all of them, never more
     }
 
+    // dob 1 Jan 2000 and 28 years 4 months 8 days old: the marks at 5, 10, 15, 20, 25 are reached (5), the other 10 are ahead.
+    private val dob = LocalDate.of(2000, 1, 1)
+    private val today = dob.plusYears(28).plusMonths(4).plusDays(8)
+    private val seasons = Array(LIFE_MONTHS) { lifeMonthSeason(dob, it) }
+    private fun block(firstYear: Int, years: Int) =
+        renderCanvas(480, 40 * years) { drawLifeBlock(firstYear, years, seasons, lifeProgress(dob, today), null, 1f, Color.White) }
+
+    /** The green line across the top of a row is drawn 1.5 dp thick at the very top of its 40 px slot: look at its first pixel row, over a gap. */
+    private fun lineAt(image: java.awt.image.BufferedImage, row: Int): Triple<Int, Int, Int> {
+        val x = 20 + 40 * 4 // the middle of a slot, where the line is 6 px clear of the square below it
+        val y = row * 40
+        return Triple(image.r(x, y), image.g(x, y), image.b(x, y))
+    }
+
     @Test fun theGridDrawsGreenLinesSolidForReachedMarksAndFadedForTheOnesAhead() {
-        // 28 years 4 months old: the marks at 5, 10, 15, 20, 25 are reached (5), the other 10 are ahead.
-        val store = DesktopStore().also {
-            it.loadSampleData()
-            it.enterDateOfBirth(it.today.minusYears(28).minusMonths(4).minusDays(8))
+        // Ages 0-19: marks at 5, 10, 15 (rows 5, 10, 15) are all reached: solid green 0x4ADE80 (74, 222, 128).
+        val first = block(0, 20)
+        for (row in listOf(5, 10, 15)) {
+            val (r, g, b) = lineAt(first, row)
+            assertTrue(g > 190 && r < 130 && g > r + 80, "age $row: solid green line expected, got ($r, $g, $b)")
         }
-        val link = LinkController(store, LinkStorage(Files.createTempDirectory("life-marks").toFile()), { _, _ -> LinkResult.Failed("x") }, CoroutineScope(Job()), Dispatchers.Unconfined)
-        val scene = ImageComposeScene(width = 1324, height = 824, density = Density(1f)) { A2Theme { A2App(store, link, Page.LIFE) } }
-        try {
-            scene.render(0)
-            val png = scene.render(100_000_000).encodeToData(EncodedImageFormat.PNG)!!.bytes
-            val image = javax.imageio.ImageIO.read(png.inputStream())
-            var solidRows = 0
-            var fadedRows = 0
-            var otherGreenRows = 0
-            for (y in 240 until image.height - 40) {
-                var solid = 0
-                var faded = 0
-                for (x in 0 until image.width) {
-                    val c = image.getRGB(x, y)
-                    val r = (c shr 16) and 0xFF
-                    val g = (c shr 8) and 0xFF
-                    val b = c and 0xFF
-                    if (g > 200 && r < 120 && b < 170) solid++               // the solid green (0x4ADE80)
-                    else if (g in 70..130 && g > r + 25 && g > b + 10) faded++ // the same green at 45%
-                }
-                // A mark's line is a long unbroken run of green across the label and the 12 months.
-                if (solid > 250) solidRows++
-                if (faded > 250) fadedRows++
-                if (solid in 1..249 && faded in 1..249) otherGreenRows++
-            }
-            // Each line is drawn 1.5 dp thick, so a line covers 1-2 pixel rows (+ anti-aliasing): 5 solid
-            // lines and 10 faded ones, each seen once or twice.
-            assertTrue(solidRows in 5..15, "solid green line rows: $solidRows")
-            assertTrue(fadedRows in 10..30, "faded green line rows: $fadedRows")
-            assertTrue(fadedRows > solidRows, "there are more marks ahead ($fadedRows rows) than behind ($solidRows rows)")
-        } finally {
-            scene.close()
+        // Ages 20-39: 20 and 25 (rows 0 and 5) are reached, 30 and 35 (rows 10 and 15) are still ahead: the same green at 45%.
+        val second = block(20, 20)
+        for (row in listOf(0, 5)) {
+            val (r, g, b) = lineAt(second, row)
+            assertTrue(g > 190 && r < 130, "age ${20 + row}: solid green line expected, got ($r, $g, $b)")
+        }
+        for (row in listOf(10, 15)) {
+            val (r, g, b) = lineAt(second, row)
+            assertTrue(g in 70..170 && g > r + 25, "age ${20 + row}: faded green line expected, got ($r, $g, $b)")
+        }
+        // Every other row top is just the dark gap between two bands (maybe a little glow in it): no green line.
+        for (row in listOf(1, 4, 6, 9, 11, 14, 16, 19)) {
+            val (r, g, b) = lineAt(second, row)
+            assertTrue(g - maxOf(r, b) < 30, "age ${20 + row}: no green line expected, got ($r, $g, $b)")
         }
     }
 }

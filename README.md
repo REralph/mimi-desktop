@@ -3,13 +3,13 @@
 ![Kotlin](https://img.shields.io/badge/Kotlin-2.4-7F52FF?logo=kotlin&logoColor=white)
 ![Compose Multiplatform](https://img.shields.io/badge/Compose-Desktop-4285F4?logo=jetpackcompose&logoColor=white)
 ![Windows](https://img.shields.io/badge/platform-Windows-0078D6?logo=windows&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-833%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-1712%20passing-brightgreen)
 ![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)
 
 **Mimi** is a personal life-organiser made of two apps I designed and built: an Android app (habits,
 calendar, tasks, gym log, dream journal) and this **Windows desktop companion**, which syncs with the
-phone over home Wi-Fi and adds a big-screen calendar, a skin-care and supplements planner, and a
-job-application tracker that reads Gmail.
+phone over home Wi-Fi and adds a big-screen calendar, a skin-care and supplements planner, a daily
+Vitality score, and a job-application tracker that reads Gmail.
 
 ![Calendar page](docs/screenshots/calendar.png)
 
@@ -21,7 +21,7 @@ job-application tracker that reads Gmail.
 
 ## Try it (Windows 10/11, no install)
 
-1. Download `Mimi-desktop-1.0.1-windows-x64.zip` from the [latest release](https://github.com/REralph/mimi-desktop/releases/latest)
+1. Download `Mimi-desktop-1.1.0-windows-x64.zip` from the [latest release](https://github.com/REralph/mimi-desktop/releases/latest)
    and unzip it. Java is included.
 2. Double-click **`Start Mimi demo.bat`**. The app opens with invented sample data and a pretend phone,
    and nothing is read from or saved to your PC.
@@ -42,10 +42,19 @@ is the real app, which pairs with the Mimi phone app over Wi-Fi.
   offer, rejection) and merges them with job folders on disk into one status table.
 - **Rules-based planners**: an evening skin-care plan that spaces out exfoliating nights and can use
   a UV forecast (Open-Meteo), and a supplements schedule checked against NHS/EFSA upper limits.
-- **Well tested**: 833 automated tests (unit, UI and **interop tests** that compile the phone's real
-  link code and run the desktop client against it, so the two sides can't drift apart).
+- **Vitality card**: every day is worth up to 100 points from supplements, skin care, repeating chores
+  and habits (a streak earns more the longer it runs; a bad habit costs more the more it repeats), with a
+  score over a chosen stretch (today, 3 days, a week, a month or more), plain-language "where I'm low"
+  notes and a companion that reacts to how the days are going.
+- **Kindle dashboard**: Mimi serves a small greyscale touch page to a Kindle on the same Wi-Fi, for
+  ticking off habits, skin care and supplements, with live London bus times (TfL) and the rain forecast.
+- **Diagnostics built in**: an activity log, a watchdog that records where the window froze, detection
+  of runs that didn't close properly, and a log-report script, used to improve the app from real use.
+- **Well tested**: 1,712 automated tests (unit and UI), plus **interop tests** that compile the phone's
+  real link code and run the desktop client against it whenever the phone project sits next to this one,
+  so the two sides can't drift apart.
 - Custom dark "glass" UI in Compose Desktop with its own window frame, an emoji picker and a
-  developer mode that labels every UI section with a reference number.
+  Reference mode that labels every UI section with a reference number.
 
 ## Tech stack
 

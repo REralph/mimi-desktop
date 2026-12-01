@@ -14,6 +14,7 @@ import com.example.a2desktop.logic.VitaminSettings
 import com.example.a2desktop.logic.VitaminState
 import com.example.a2desktop.logic.ZincPlan
 import com.example.a2desktop.logic.planZinc
+import com.example.a2desktop.link.CrashLog
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -44,6 +45,8 @@ internal data class VitaminFile(
     val tickFrom: Long? = null,
     /** Ticks made here that the phone's record doesn't hold (it doesn't know that supplement yet): epoch day -> supplement name -> value. See [VitaminStore]. */
     val heldHere: Map<Long, Map<String, Boolean>> = emptyMap(),
+    /** The supplements begun on the card (the clove, the garlic): supplement name -> the day (epoch day) it began — see [VitaminSettings.began]. */
+    val began: Map<String, Long> = emptyMap(),
 )
 
 /** The marks in a file, with the old zinc lists folded in (a mark already there wins over an old list). */
@@ -65,13 +68,13 @@ internal fun Map<LocalDate, Map<Supplement, Boolean>>.heldToWire(): Map<Long, Ma
     entries.sortedBy { it.key }.associate { (day, bySupplement) -> day.toEpochDay() to bySupplement.entries.associate { it.key.name to it.value } }
 
 internal fun VitaminFile.toState(): VitaminState = VitaminState.fromWire(
-    LinkVitamins(zincEveryDay, magnesiumTablets, softgelDays, organCapsules, trackedFrom, tickFrom, toMarks()),
+    LinkVitamins(zincEveryDay, magnesiumTablets, softgelDays, organCapsules, trackedFrom, tickFrom, toMarks(), began),
 )
 
 internal fun VitaminState.toFile(): VitaminFile = toWire().let { w ->
     VitaminFile(
         zincEveryDay = w.zincEveryDay, magnesiumTablets = w.magnesiumTablets, softgelDays = w.softgelDays, organCapsules = w.organCapsules,
-        trackedFrom = w.trackedFrom, tickFrom = w.tickFrom, marks = w.marks,
+        trackedFrom = w.trackedFrom, tickFrom = w.tickFrom, marks = w.marks, began = w.began,
     )
 }
 
@@ -145,7 +148,7 @@ class VitaminStore(private val file: File? = null, private val clock: () -> Long
             val temp = File(f.parentFile, f.name + ".tmp")
             temp.writeText(json.encodeToString(state.toFile().copy(heldHere = held.heldToWire())))
             Files.move(temp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING)
-        }
+        }.onFailure { CrashLog.record("Couldn't save the supplement ticks (vitamins.json)", it) }
     }
 
     /**
@@ -223,6 +226,16 @@ class VitaminStore(private val file: File? = null, private val clock: () -> Long
             problem = null
             send.send(listOf(command)) { result -> if (result is EditResult.Failed) problem = result.message }
         }
+    }
+
+    /**
+     * Says [supplement] (the clove or the garlic) was begun on [day]: from then on it is on the card, here and on the phone. Sent to the phone like every other change; it shows when the phone answers.
+     * A supplement that is already begun on that day is left as it is.
+     */
+    @Synchronized
+    fun begin(supplement: Supplement, day: LocalDate) {
+        if (settings.began[supplement] == day) return
+        change(LinkCareCommand("vit.begin", day.toEpochDay(), supplement = supplement.name)) { it.setBegan(supplement, day) }
     }
 
     @Synchronized
